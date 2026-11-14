@@ -1,14 +1,29 @@
-"""Rollout helpers: EOS set and EOS-aware masks/labels (ported from reference/grpo_train_v100.py).
-
-The `generate` wrapper is added in milestone 2.
-"""
+"""Rollouts: generation, EOS set and EOS-aware masks/labels (ported from reference/grpo_train_v100.py)."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 
 IGNORE_INDEX = -100
+
+
+def generate(policy_core, input_ids: torch.Tensor, prompt_mask: torch.Tensor, cfg, eos_ids: list[int],
+             pad_token_id: int, autocast=nullcontext) -> torch.Tensor:
+    """K sampled rollouts per prompt -> [B*K, prompt_len + resp_len]; rows i*K..i*K+K-1 = prompt i.
+
+    top_k=0 and repetition_penalty=1.0 override Qwen's generation_config, which would otherwise
+    add top-k and a repetition penalty (rollouts must be sampled from the policy we train on).
+    Call through the unwrapped model (policy.module under DDP)."""
+    g = cfg.grpo
+    with torch.no_grad(), autocast():
+        return policy_core.generate(
+            input_ids=input_ids, attention_mask=prompt_mask,
+            max_new_tokens=g.max_new_tokens, do_sample=True, num_return_sequences=g.K,
+            top_p=g.top_p, temperature=g.temperature, top_k=0, repetition_penalty=1.0,
+            eos_token_id=eos_ids, pad_token_id=pad_token_id,
+        )
 
 
 def build_eos_ids(gen_cfg_eos, tokenizer_eos: int) -> list[int]:

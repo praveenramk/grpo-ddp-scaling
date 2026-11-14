@@ -31,6 +31,7 @@ class DataCfg:
     path: str = "data/processed/omi2_gsm8k_level.parquet"
     stream_fallback_n: int = 2000
     max_problem_chars: int = 1500
+    num_workers: int = 2         # DataLoader workers (reference default)
 
 
 @dataclass

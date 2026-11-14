@@ -30,4 +30,33 @@ srun -p short -c 32 --mem=64G --time=02:00:00 \
 `configs/base.yaml` holds every default; other files override only what they change.
 Overrides: `--config configs/ddp_2gpu.yaml --set grpo.K=4 --set run.max_steps=30`.
 
-Training, evaluation, profiling and Slurm scripts are added in later milestones.
+## Training
+
+```bash
+$ENV/bin/python -m train.train --config configs/single_gpu.yaml --set run.max_steps=20       # 1 GPU, no DDP
+$ENV/bin/torchrun --standalone --nproc_per_node=2 -m train.train --config configs/ddp_2gpu.yaml
+```
+
+Each run writes `runs/<run_name>/` with `config.json` (resolved config + environment),
+`metrics.jsonl`, `samples.jsonl` and `summary.json`.
+
+## Slurm (submit from the repo root; job logs go to `logs/`)
+
+```bash
+RUN_NAME=fp16_1gpu sbatch scripts/slurm/train_1gpu.sbatch --set run.max_steps=20
+RUN_NAME=ddp2_sxm2 sbatch scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
+RUN_NAME=ddp2_pcie sbatch --gres=gpu:v100-pcie:2 scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
+RUN_NAME=ddp4      sbatch scripts/slurm/train_4gpu.sbatch                # multigpu partition
+sbatch scripts/slurm/parity.sbatch                                       # reference vs new code, 5 steps
+sbatch scripts/slurm/prep_cpu.sbatch --split train_5M --sources gsm8k_level
+```
+
+Arguments after the script name go to `train.train`. The scripts also save `job_env.txt`
+(GPUs, `nvidia-smi topo -m`, torch build) and `gpu_util.csv` (1 s samples) in the run directory.
+
+## Analysis
+
+```bash
+$ENV/bin/python -m analysis.compare_runs runs/<a> runs/<b>
+$ENV/bin/python -m analysis.parity runs/parity_ref_<job> runs/parity_new_<job>
+```

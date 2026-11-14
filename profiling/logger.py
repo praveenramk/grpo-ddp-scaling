@@ -1,0 +1,160 @@
+"""Run logs: config.json, metrics.jsonl, samples.jsonl, summary.json, and console lines.
+
+Only rank 0 writes. `summarize` and `verdicts` are pure (CPU-testable).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import socket
+from datetime import datetime
+
+import torch
+
+PHASE_NAMES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update", "other"]
+PRINT_PHASES = [("roll", "rollout"), ("old", "old_logprobs"), ("ref", "ref_logprobs"),
+                ("rew", "reward"), ("upd", "update")]
+
+
+def default_run_name(cfg, world_size: int) -> str:
+    return cfg.run.run_name or f"{cfg.precision.mode}_{world_size}gpu_{datetime.now():%Y%m%d_%H%M%S}"
+
+
+def collect_env(st, cfg, model, tokenizer, data_source: str, n_problems: int, eos_ids: list[int]) -> dict:
+    """Environment info written next to the resolved config."""
+    import transformers
+    env = {
+        "start_time": datetime.now().isoformat(),
+        "world_size": st.world_size, "ddp": st.use_ddp, "hostname": socket.gethostname(),
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+        "slurm_partition": os.environ.get("SLURM_JOB_PARTITION"),
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "torch": torch.__version__, "cuda": torch.version.cuda,
+        "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None,
+        "nccl": None, "transformers": transformers.__version__,
+        "attn_implementation": getattr(model.config, "_attn_implementation", None),
+        "n_params": sum(p.numel() for p in model.parameters()),
+        "eos_ids": eos_ids, "pad_id": tokenizer.pad_token_id,
+        "data_source": data_source, "n_problems": n_problems,
+    }
+    if st.device.type == "cuda":
+        props = torch.cuda.get_device_properties(st.device)
+        env.update(gpu=props.name, gpu_mem_gb=round(props.total_memory / 1e9, 1),
+                   compute_capability=list(torch.cuda.get_device_capability(st.device)))
+        if st.dist_on:
+            env["nccl"] = ".".join(map(str, torch.cuda.nccl.version()))
+    else:
+        env.update(gpu=None, gpu_mem_gb=None, compute_capability=None)
+    return env
+
+
+class RunLogger:
+    def __init__(self, run_dir: str, master: bool):
+        self.run_dir, self.master = run_dir, master
+        if master:
+            os.makedirs(run_dir, exist_ok=True)
+            for name in ("metrics.jsonl", "samples.jsonl"):
+                open(self.path(name), "w").close()
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.run_dir, name)
+
+    def write_config(self, run_name: str, resolved_cfg: dict, env: dict) -> None:
+        """config.json: run name, fully resolved config, environment (env keys are top level)."""
+        if self.master:
+            with open(self.path("config.json"), "w") as f:
+                json.dump({"run_name": run_name, "config": resolved_cfg, **env}, f, indent=2)
+
+    def _append(self, name: str, obj: dict) -> None:
+        if self.master:
+            with open(self.path(name), "a") as f:
+                f.write(json.dumps(obj) + "\n")
+
+    def log_metrics(self, m: dict) -> None:
+        self._append("metrics.jsonl", m)
+
+    def log_sample(self, s: dict) -> None:
+        self._append("samples.jsonl", s)
+
+    def write_summary(self, summary: dict) -> None:
+        if self.master:
+            with open(self.path("summary.json"), "w") as f:
+                json.dump(summary, f, indent=2)
+
+
+def step_line(m: dict, max_steps: int) -> str:
+    frac = {short: 100 * m[f"t_{k}"] / m["t_step"] for short, k in PRINT_PHASES}
+    return (f"step {m['step'] + 1:3d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
+            f"acc {m['correct']:.2f} zero-adv {m['zero_adv_frac']:.2f} | loss {m['loss']:+.4f} "
+            f"gnorm {m['grad_norm']:.3f} scale {m['scale']:.0f} skip {int(m['skipped_updates'])} | "
+            f"{m['t_step']:.1f}s (" + " ".join(f"{s} {v:.0f}%" for s, v in frac.items()) + ") | "
+            f"{m['rollout_tok_per_s']:.0f} roll tok/s | len {m['resp_len_mean']:.0f} "
+            f"trunc {m['truncated_frac']:.2f} | peak {m['mem_peak']:.1f} GB")
+
+
+def _mean(recs: list[dict], k: str) -> float:
+    vals = [r[k] for r in recs if k in r and not (isinstance(r[k], float) and math.isnan(r[k]))]
+    return sum(vals) / len(vals) if vals else float("nan")
+
+
+def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs: int,
+              gpu_mem_gb: float | None) -> dict:
+    """Averages exclude the first `summary_skip` steps (when there are more steps than that)."""
+    skip = summary_skip if len(records) > summary_skip else 0
+    rs = records[skip:]
+    head, tail = records[:5], records[-5:]
+    step_time = _mean(rs, "t_step")
+    return {
+        "run_name": run_name, "steps": len(records), "summary_excludes_first_steps": skip,
+        "step_time_s": step_time, "data_wait_s": _mean(rs, "t_data"),
+        "phase_time_s": {p: _mean(rs, f"t_{p}") for p in PHASE_NAMES},
+        "phase_frac": {p: _mean(rs, f"t_{p}") / step_time for p in PHASE_NAMES},
+        "rollout_tok_per_s": _mean(rs, "rollout_tok_per_s"), "train_tok_per_s": _mean(rs, "train_tok_per_s"),
+        "rollout_imbalance": _mean(rs, "rollout_imbalance"),
+        "peak_mem_gb": max(r["mem_peak"] for r in records), "gpu_mem_gb": gpu_mem_gb,
+        "peak_mem_by_phase_gb": {p: max(r.get(f"mem_{p}", 0.0) for r in records) for p in PHASE_NAMES[:-1]},
+        "skipped_updates": int(sum(r["skipped_updates"] for r in records)),
+        "total_updates": len(records) * ppo_epochs,
+        "final_scale": records[-1]["scale"],
+        "nonfinite_loss_steps": sum(1 for r in records if not math.isfinite(r["loss"])),
+        "reward_first5": _mean(head, "reward"), "reward_last5": _mean(tail, "reward"),
+        "format_first5": _mean(head, "format"), "format_last5": _mean(tail, "format"),
+        "correct_first5": _mean(head, "correct"), "correct_last5": _mean(tail, "correct"),
+        "zero_adv_frac": _mean(rs, "zero_adv_frac"), "truncated_frac": _mean(rs, "truncated_frac"),
+        "resp_len_mean": _mean(rs, "resp_len_mean"), "pad_efficiency": _mean(rs, "pad_efficiency"),
+    }
+
+
+def verdicts(summary: dict, fp16: bool) -> list[tuple[bool, str]]:
+    """The smoke-test checks from the reference: (ok, description)."""
+    s = summary
+    skip_rate = s["skipped_updates"] / max(s["total_updates"], 1)
+    mem_ok = s["gpu_mem_gb"] is None or s["peak_mem_gb"] < 0.9 * s["gpu_mem_gb"]
+    gpu_mem = f"{s['gpu_mem_gb']:.0f}" if s["gpu_mem_gb"] else "?"
+    return [
+        (s["nonfinite_loss_steps"] == 0, f"no NaN/inf loss ({s['nonfinite_loss_steps']} bad steps)"),
+        (skip_rate <= 0.10, f"skipped updates {s['skipped_updates']}/{s['total_updates']} "
+                            f"({100 * skip_rate:.0f}%; occasional skips are normal in fp16)"
+                            + (f" | final loss scale {s['final_scale']:.0f}" if fp16 else "")),
+        (mem_ok, f"peak memory {s['peak_mem_gb']:.1f} / {gpu_mem} GB"),
+        (s["format_last5"] >= s["format_first5"],
+         f"format reward not falling ({s['format_first5']:.2f} -> {s['format_last5']:.2f}; "
+         f"correctness may stay flat in 20 steps)"),
+    ]
+
+
+def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
+    s = summary
+    print("\n================ summary ================")
+    print(f"step time {s['step_time_s']:.1f}s (excluding first {s['summary_excludes_first_steps']} steps) | "
+          f"rollout {s['rollout_tok_per_s']:.0f} tok/s | train {s['train_tok_per_s']:.0f} tok/s")
+    print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in PHASE_NAMES))
+    print("peak memory by phase (GB): " + ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items()))
+    print(f"reward {s['reward_first5']:.2f} -> {s['reward_last5']:.2f} | "
+          f"format {s['format_first5']:.2f} -> {s['format_last5']:.2f} | "
+          f"accuracy {s['correct_first5']:.2f} -> {s['correct_last5']:.2f}")
+    print("\n------------- smoke test -------------")
+    for ok, text in verdicts(s, fp16):
+        print(f"[{'PASS' if ok else 'CHECK'}] {text}")
+    print(f"\nlogs: {run_dir}/ (config.json, metrics.jsonl, samples.jsonl, summary.json)", flush=True)

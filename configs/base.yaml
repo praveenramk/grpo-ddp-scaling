@@ -6,6 +6,7 @@ data:
   path: data/processed/omi2_gsm8k_level.parquet   # falls back to streaming if missing
   stream_fallback_n: 2000
   max_problem_chars: 1500
+  num_workers: 2         # DataLoader workers (reference default)
 grpo:
   batch_size: 1          # prompts per GPU per step
   K: 4                   # rollouts per prompt

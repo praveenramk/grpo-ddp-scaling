@@ -6,3 +6,5 @@ data/processed/
 *.pickle
 *.egg-info/
 .venv/
+logs/*
+!logs/.gitkeep

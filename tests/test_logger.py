@@ -1,0 +1,71 @@
+import json
+import math
+
+import pytest
+
+from profiling.logger import RunLogger, step_line, summarize, verdicts
+
+PHASES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update", "other"]
+
+
+def rec(step, t_step=10.0, reward=1.0, fmt=0.5, loss=0.1, skipped=0, mem=16.0, scale=1024.0):
+    r = {"step": step, "t_step": t_step, "t_data": 0.01, "reward": reward, "format": fmt, "correct": 0.25,
+         "zero_adv_frac": 0.5, "loss": loss, "grad_norm": 0.3, "skipped_updates": skipped,
+         "resp_len_mean": 100.0, "truncated_frac": 0.1, "pad_efficiency": 0.6, "rollout_tok_per_s": 300.0,
+         "train_tok_per_s": 6000.0, "rollout_imbalance": 1.0, "mem_peak": mem, "scale": scale, "lr": 1e-5}
+    for p in PHASES:
+        r[f"t_{p}"] = t_step / len(PHASES)
+        r[f"mem_{p}"] = mem if p == "update" else mem / 2
+    return r
+
+
+def test_summary_skips_warmup_and_fractions():
+    recs = [rec(0, t_step=100.0), rec(1, t_step=100.0)] + [rec(i) for i in range(2, 10)]
+    s = summarize(recs, "x", summary_skip=2, ppo_epochs=4, gpu_mem_gb=32.0)
+    assert s["step_time_s"] == pytest.approx(10.0)
+    assert s["summary_excludes_first_steps"] == 2
+    assert sum(s["phase_frac"].values()) == pytest.approx(1.0)
+    assert s["total_updates"] == 40
+    assert s["peak_mem_by_phase_gb"]["update"] == 16.0
+    assert "other" not in s["peak_mem_by_phase_gb"]
+
+
+def test_summary_with_too_few_steps_uses_all():
+    s = summarize([rec(0, t_step=4.0), rec(1, t_step=6.0)], "x", 2, 4, 32.0)
+    assert s["summary_excludes_first_steps"] == 0 and s["step_time_s"] == 5.0
+
+
+def test_first5_last5_and_nan_safe():
+    recs = [rec(i, fmt=0.2) for i in range(5)] + [rec(i, fmt=0.8) for i in range(5, 10)]
+    recs[3]["reward"] = float("nan")
+    s = summarize(recs, "x", 2, 4, 32.0)
+    assert s["format_first5"] == pytest.approx(0.2) and s["format_last5"] == pytest.approx(0.8)
+    assert math.isfinite(s["reward_first5"])
+
+
+def test_verdicts():
+    good = summarize([rec(i) for i in range(10)], "x", 2, 4, 32.0)
+    assert all(ok for ok, _ in verdicts(good, fp16=True))
+    bad_recs = [rec(i, skipped=1, mem=30.0, loss=float("nan") if i == 4 else 0.1,
+                    fmt=0.9 if i < 5 else 0.1) for i in range(10)]
+    bad = summarize(bad_recs, "x", 2, 4, 32.0)
+    assert [ok for ok, _ in verdicts(bad, fp16=True)] == [False, False, False, False]
+
+
+def test_run_logger_files(tmp_path):
+    log = RunLogger(str(tmp_path / "run"), master=True)
+    log.write_config("run", {"grpo": {"K": 4}}, {"data_source": "s", "n_problems": 3})
+    log.log_metrics({"a": 1})
+    log.log_metrics({"a": 2})
+    log.write_summary({"ok": True})
+    cfg = json.loads((tmp_path / "run" / "config.json").read_text())
+    assert cfg["config"]["grpo"]["K"] == 4 and cfg["data_source"] == "s" and cfg["n_problems"] == 3
+    assert len((tmp_path / "run" / "metrics.jsonl").read_text().splitlines()) == 2
+    assert (tmp_path / "run" / "samples.jsonl").exists()
+    RunLogger(str(tmp_path / "other"), master=False).log_metrics({"a": 1})
+    assert not (tmp_path / "other").exists()
+
+
+def test_step_line_formats():
+    line = step_line(rec(0), 30)
+    assert line.startswith("step   1/30") and "roll" in line and "GB" in line
