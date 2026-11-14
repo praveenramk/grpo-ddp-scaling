@@ -1,0 +1,50 @@
+# All defaults. Matches reference/grpo_train_v100.py except where docs/PROJECT_PLAN.md §3
+# says otherwise (batch_size 1, init_scale 1024). Other configs override only what they change.
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+data:
+  path: data/processed/omi2_gsm8k_level.parquet   # falls back to streaming if missing
+  stream_fallback_n: 2000
+  max_problem_chars: 1500
+grpo:
+  batch_size: 1          # prompts per GPU per step
+  K: 4                   # rollouts per prompt
+  max_new_tokens: 256
+  ppo_epochs: 4
+  clip_range: 0.2
+  kl_coef: 0.005
+  temperature: 1.0
+  top_p: 0.9
+optim:
+  lr: 1.0e-5
+  min_lr: 1.0e-6
+  warmup_frac: 0.1
+  weight_decay: 0.1
+  max_grad_norm: 0.1
+precision:
+  mode: fp16             # fp16 | fp32
+  init_scale: 1024       # GradScaler start (reference used 65536; 1024 avoids early skips)
+memory:
+  chunked_logprobs: false
+  chunk_tokens: 128      # sequence positions per chunk
+parallel:
+  force_ddp: false       # wrap in DDP even on 1 GPU (to measure DDP overhead)
+  bucket_cap_mb: 25      # DDP default
+  comm_hook: none        # none | fp16
+  micro_batch_seqs: 0    # 0 = no micro-batching (stretch)
+  length_aware: false    # stretch
+  reuse_epoch0_logprobs: false   # optional quick win
+run:
+  max_steps: 30
+  seed: 42
+  out_dir: runs
+  run_name: null         # auto: <precision>_<N>gpu_<timestamp>
+  save_every: 0
+  save_final: false
+  summary_skip: 2        # warm-up steps excluded from averages
+profiling:
+  profile: false
+  wait: 2
+  warmup: 1
+  active: 2
+  memory_snapshot: false

@@ -1,0 +1,242 @@
+"""Config system: nested dataclasses loaded from YAML with dot-path CLI overrides.
+
+    cfg = load_config(["configs/ddp_2gpu.yaml"], ["grpo.K=4", "run.max_steps=30"])
+
+`configs/base.yaml` is always loaded first; each extra file overrides only the keys it
+sets; `--set a.b=value` overrides are applied last. Unknown keys raise.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import os
+import types
+import typing
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import yaml
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_CONFIG = os.path.join(REPO_ROOT, "configs", "base.yaml")
+
+
+@dataclass
+class ModelCfg:
+    name: str = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+@dataclass
+class DataCfg:
+    path: str = "data/processed/omi2_gsm8k_level.parquet"
+    stream_fallback_n: int = 2000
+    max_problem_chars: int = 1500
+
+
+@dataclass
+class GrpoCfg:
+    batch_size: int = 1          # prompts per GPU per step
+    K: int = 4                   # rollouts per prompt
+    max_new_tokens: int = 256
+    ppo_epochs: int = 4
+    clip_range: float = 0.2
+    kl_coef: float = 0.005
+    temperature: float = 1.0
+    top_p: float = 0.9
+
+
+@dataclass
+class OptimCfg:
+    lr: float = 1.0e-5
+    min_lr: float = 1.0e-6
+    warmup_frac: float = 0.1
+    weight_decay: float = 0.1
+    max_grad_norm: float = 0.1
+
+
+@dataclass
+class PrecisionCfg:
+    mode: str = "fp16"           # fp16 | fp32
+    init_scale: float = 1024.0
+
+
+@dataclass
+class MemoryCfg:
+    chunked_logprobs: bool = False
+    chunk_tokens: int = 128
+
+
+@dataclass
+class ParallelCfg:
+    force_ddp: bool = False
+    bucket_cap_mb: int = 25
+    comm_hook: str = "none"      # none | fp16
+    micro_batch_seqs: int = 0
+    length_aware: bool = False
+    reuse_epoch0_logprobs: bool = False
+
+
+@dataclass
+class RunCfg:
+    max_steps: int = 30
+    seed: int = 42
+    out_dir: str = "runs"
+    run_name: Optional[str] = None
+    save_every: int = 0
+    save_final: bool = False
+    summary_skip: int = 2
+
+
+@dataclass
+class ProfilingCfg:
+    profile: bool = False
+    wait: int = 2
+    warmup: int = 1
+    active: int = 2
+    memory_snapshot: bool = False
+
+
+@dataclass
+class Config:
+    model: ModelCfg = field(default_factory=ModelCfg)
+    data: DataCfg = field(default_factory=DataCfg)
+    grpo: GrpoCfg = field(default_factory=GrpoCfg)
+    optim: OptimCfg = field(default_factory=OptimCfg)
+    precision: PrecisionCfg = field(default_factory=PrecisionCfg)
+    memory: MemoryCfg = field(default_factory=MemoryCfg)
+    parallel: ParallelCfg = field(default_factory=ParallelCfg)
+    run: RunCfg = field(default_factory=RunCfg)
+    profiling: ProfilingCfg = field(default_factory=ProfilingCfg)
+
+
+CHOICES = {
+    ("precision", "mode"): {"fp16", "fp32"},
+    ("parallel", "comm_hook"): {"none", "fp16"},
+}
+
+
+# --------------------------------------------------------------------------
+# Type coercion
+# --------------------------------------------------------------------------
+def _field_types(cls) -> dict[str, Any]:
+    hints = typing.get_type_hints(cls)
+    return {f.name: hints[f.name] for f in dataclasses.fields(cls)}
+
+
+def _coerce(value: Any, tp: Any, where: str) -> Any:
+    origin = typing.get_origin(tp)
+    if origin is typing.Union or origin is types.UnionType:
+        args = [a for a in typing.get_args(tp) if a is not type(None)]
+        if value is None:
+            return None
+        return _coerce(value, args[0], where)
+    if value is None:
+        raise ValueError(f"{where}: null is not allowed (expected {tp.__name__})")
+    if tp is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        raise ValueError(f"{where}: expected bool, got {value!r}")
+    if tp is int:
+        if isinstance(value, bool):
+            raise ValueError(f"{where}: expected int, got {value!r}")
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, int):
+            return value
+        raise ValueError(f"{where}: expected int, got {value!r}")
+    if tp is float:
+        if isinstance(value, bool):
+            raise ValueError(f"{where}: expected float, got {value!r}")
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):  # YAML reads "1e-5" (no dot) as a string
+            try:
+                return float(value)
+            except ValueError:
+                pass
+        raise ValueError(f"{where}: expected float, got {value!r}")
+    if tp is str:
+        return value if isinstance(value, str) else str(value)
+    raise TypeError(f"{where}: unsupported field type {tp}")
+
+
+# --------------------------------------------------------------------------
+# dict <-> Config
+# --------------------------------------------------------------------------
+def to_dict(cfg: Config) -> dict:
+    return dataclasses.asdict(cfg)
+
+
+def from_dict(d: dict) -> Config:
+    cfg = Config()
+    _apply_dict(cfg, d, source="dict")
+    return cfg
+
+
+def _apply_dict(cfg: Config, d: dict, source: str) -> None:
+    if not isinstance(d, dict):
+        raise ValueError(f"{source}: top level must be a mapping")
+    sections = {f.name for f in dataclasses.fields(cfg)}
+    for sec, vals in d.items():
+        if sec not in sections:
+            raise KeyError(f"{source}: unknown config section '{sec}'")
+        if vals is None:
+            continue
+        if not isinstance(vals, dict):
+            raise ValueError(f"{source}: section '{sec}' must be a mapping")
+        for key, val in vals.items():
+            _set(cfg, sec, key, val, source)
+
+
+def _set(cfg: Config, sec: str, key: str, val: Any, source: str) -> None:
+    sub = getattr(cfg, sec)
+    types_ = _field_types(type(sub))
+    if key not in types_:
+        raise KeyError(f"{source}: unknown config key '{sec}.{key}'")
+    val = _coerce(val, types_[key], f"{source}: {sec}.{key}")
+    allowed = CHOICES.get((sec, key))
+    if allowed is not None and val not in allowed:
+        raise ValueError(f"{source}: {sec}.{key}={val!r} not in {sorted(allowed)}")
+    setattr(sub, key, val)
+
+
+def apply_override(cfg: Config, override: str) -> None:
+    """Apply one `section.key=value` override; the value is parsed as YAML."""
+    if "=" not in override:
+        raise ValueError(f"override '{override}' must look like section.key=value")
+    path, raw = override.split("=", 1)
+    parts = path.strip().split(".")
+    if len(parts) != 2:
+        raise ValueError(f"override path '{path}' must be section.key")
+    sec, key = parts
+    if sec not in {f.name for f in dataclasses.fields(cfg)}:
+        raise KeyError(f"--set: unknown config section '{sec}'")
+    _set(cfg, sec, key, yaml.safe_load(raw) if raw.strip() else "", f"--set {override}")
+
+
+def load_config(paths: list[str] | None = None, overrides: list[str] | None = None,
+                base: str | None = BASE_CONFIG) -> Config:
+    cfg = Config()
+    files = ([base] if base else []) + [p for p in (paths or [])
+                                        if not base or os.path.abspath(p) != os.path.abspath(base)]
+    for p in files:
+        with open(p) as f:
+            _apply_dict(cfg, yaml.safe_load(f) or {}, source=p)
+    for o in overrides or []:
+        apply_override(cfg, o)
+    return cfg
+
+
+def add_config_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser.add_argument("--config", action="append", default=[],
+                        help="YAML file(s) applied on top of configs/base.yaml, in order")
+    parser.add_argument("--set", action="append", default=[], dest="overrides",
+                        metavar="SECTION.KEY=VALUE", help="dot-path override (repeatable)")
+    return parser
+
+
+def config_from_args(argv: list[str] | None = None) -> Config:
+    args = add_config_args(argparse.ArgumentParser()).parse_args(argv)
+    return load_config(args.config, args.overrides)

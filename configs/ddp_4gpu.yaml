@@ -1,0 +1,5 @@
+# 4 GPUs: torchrun --standalone --nproc_per_node=4 -m train.train --config configs/ddp_4gpu.yaml
+# World size comes from torchrun; batch_size is prompts per GPU (weak scaling by default).
+parallel:
+  bucket_cap_mb: 25
+  comm_hook: none

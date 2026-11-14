@@ -1,0 +1,4 @@
+# 1-GPU baseline: python -m train.train --config configs/single_gpu.yaml
+# No DDP wrapper (no RANK env var). Everything else = base.yaml.
+parallel:
+  force_ddp: false
