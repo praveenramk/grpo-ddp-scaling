@@ -25,8 +25,8 @@ class FakeTokenizer:
 
 
 def test_collate():
-    prompts, answers = make_collate(FakeTokenizer())([("q1", "1"), ("q2", "2")])
-    assert answers == ["1", "2"]
+    prompts, answers, t_collate = make_collate(FakeTokenizer())([("q1", "1"), ("q2", "2")])
+    assert answers == ["1", "2"] and 0.0 <= t_collate < 1.0
     assert prompts[0].endswith("q1|<gen>") and prompts[1].endswith("q2|<gen>")
 
 

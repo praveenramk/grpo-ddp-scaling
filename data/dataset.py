@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from torch.utils.data import Dataset
 
@@ -82,12 +83,15 @@ class ProblemDataset(Dataset):
 
 
 def make_collate(tokenizer):
-    """collate(batch of (question, answer)) -> (prompt strings, gold answers)."""
+    """collate(batch of (question, answer)) -> (prompt strings, gold answers, t_collate seconds).
+
+    t_collate is measured inside the DataLoader worker (the torch profiler cannot see workers)."""
     def collate(batch):
+        t0 = time.perf_counter()
         prompts, answers = [], []
         for question, answer in batch:
             prompts.append(tokenizer.apply_chat_template(
                 build_prompt(question), tokenize=False, add_generation_prompt=True))
             answers.append(answer)
-        return prompts, answers
+        return prompts, answers, time.perf_counter() - t0
     return collate

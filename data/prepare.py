@@ -56,36 +56,52 @@ def main(argv=None):
     p.add_argument("--out_dir", default=DEFAULT_OUT_DIR)
     p.add_argument("--out_name", default=None, help="default: omi2_<sources>")
     p.add_argument("--limit", type=int, default=0, help="use only the first N rows (testing)")
+    p.add_argument("--workers", type=int, default=0,
+                   help="verification processes (default: all cores Slurm gave us)")
     args = p.parse_args(argv)
 
     from datasets import load_dataset
 
     t0 = time.perf_counter()
+    stages = {}
+
+    def mark(stage, since):
+        stages[stage] = time.perf_counter() - since
+        return time.perf_counter()
+
     name = args.out_name or f"omi2_{args.sources}"
     split = f"{args.split}[:{args.limit}]" if args.limit else args.split
+    t = t0
     ds = load_dataset(DATASET, split=split)
     df = ds.select_columns(COLUMNS).to_pandas()
     rows_in = len(df)
-    print(f"rows in: {rows_in}", flush=True)
+    t = mark("load", t)
+    print(f"rows in: {rows_in} ({stages['load']:.0f}s)", flush=True)
 
     df = filter_rows(df, args.sources, args.max_problem_chars)
-    print(f"after empty/dedupe/length/source filters: {len(df)}", flush=True)
+    t = mark("filter_dedupe", t)
+    print(f"after empty/dedupe/length/source filters: {len(df)} ({stages['filter_dedupe']:.1f}s)", flush=True)
 
     n_cpu = len(os.sched_getaffinity(0))  # cores Slurm gave us, not the whole node
-    with Pool(n_cpu) as pool:
+    workers = args.workers or n_cpu
+    with Pool(workers) as pool:
         df["verifiable"] = pool.map(verifiable, df["expected_answer"], chunksize=1000)
+    t = mark("verify", t)
     per_source = source_stats(df)
 
     kept = df[df["verifiable"]].drop(columns="verifiable").reset_index(drop=True)
     os.makedirs(args.out_dir, exist_ok=True)
     out = os.path.join(args.out_dir, f"{name}.parquet")
     kept.to_parquet(out)
+    mark("write", t)
 
     stats = {
         "dataset": DATASET, "split": args.split, "limit": args.limit, "sources": args.sources,
         "max_problem_chars": args.max_problem_chars, "rows_in": rows_in,
         "rows_after_filters": len(df), "rows_out": len(kept), "per_source": per_source,
-        "n_cpu": n_cpu, "wall_time_s": time.perf_counter() - t0, "output": out,
+        "n_cpu": n_cpu, "workers": workers, "stage_time_s": stages,
+        "verify_rows_per_s": len(df) / stages["verify"] if stages["verify"] > 0 else None,
+        "wall_time_s": time.perf_counter() - t0, "output": out,
     }
     with open(os.path.join(args.out_dir, f"{name}_stats.json"), "w") as f:
         json.dump(stats, f, indent=2)

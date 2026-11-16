@@ -32,6 +32,7 @@ class DataCfg:
     stream_fallback_n: int = 2000
     max_problem_chars: int = 1500
     num_workers: int = 2         # DataLoader workers (reference default)
+    pin_memory: bool = True      # pin tokenized prompts before the host-to-GPU copy
 
 
 @dataclass
@@ -90,7 +91,7 @@ class RunCfg:
 
 @dataclass
 class ProfilingCfg:
-    profile: bool = False
+    level: str = "standard"      # minimal | standard | full
     wait: int = 2
     warmup: int = 1
     active: int = 2
@@ -113,6 +114,7 @@ class Config:
 CHOICES = {
     ("precision", "mode"): {"fp16", "fp32"},
     ("parallel", "comm_hook"): {"none", "fp16"},
+    ("profiling", "level"): {"minimal", "standard", "full"},
 }
 
 

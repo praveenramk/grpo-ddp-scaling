@@ -45,3 +45,5 @@ sbatch scripts/slurm/train_2gpu.sbatch                               # NVLink; P
 ## Working style
 
 Follow the milestone order in `docs/PROJECT_PLAN.md` §10. Finish and test one milestone before the next. After each milestone, report what changed, how it was tested, and the exact Explorer command to run it.
+
+Track progress in `docs/TASKS.csv`. After each milestone, and whenever a GPU result comes back, update the matching rows: `status` (`done`, `code_ready`, `todo` or `optional`), `completed_on` (YYYY-MM-DD) and `evidence` (a commit, run directory or test). Add a row for any new task.

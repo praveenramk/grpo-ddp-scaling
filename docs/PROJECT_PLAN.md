@@ -25,7 +25,7 @@ This document is the brief for Claude Code. Read it fully before writing code, a
 |---|---|
 | Python env | `/courses/CSYE7105.202710/students/ramkumar.pr/envs/grpo` (Python 3.12). Job scripts call `$ENV/bin/python` and `$ENV/bin/torchrun` by full path. |
 | PyTorch | 2.14 with CUDA 12.6 (`torch==2.14.*` from the cu126 index). 2.15 dropped Volta; cu128/cu129 builds lack sm_70 kernels. |
-| Other packages | `transformers`, `datasets`, `math-verify`, `pandas`, `pyarrow`, `pyyaml`, `tensorboard`, `matplotlib`, `pytest` |
+| Other packages | `transformers`, `datasets`, `math-verify`, `pandas`, `pyarrow`, `pyyaml`, `tensorboard`, `matplotlib`, `pytest`, `psutil`; optional `py-spy` for Python-side sampling profiles |
 | HF cache | `HF_HOME=/scratch/$USER/hf_cache` |
 | Model | `Qwen/Qwen2.5-0.5B-Instruct`: 494M params, ~152k vocab, separate pad and EOS tokens; checkpoint stored in bf16 (load policy as fp32, reference as fp16) |
 | Dataset | `nvidia/OpenMathInstruct-2`, split `train_5M` (6.55 GB, 5M rows, ~2.2B tokens) |
@@ -103,6 +103,7 @@ grpo-ddp/
 │   └── check_accuracy.py         # grading-vs-difficulty diagnosis of a run
 ├── profiling/
 │   ├── timers.py                 # CUDA-synced phase timers + per-phase peak memory
+│   ├── resources.py              # CPU utilization and host memory sampling (psutil)
 │   ├── profiler.py               # torch.profiler wrapper + NCCL time extraction
 │   ├── memory.py                 # memory snapshot helpers
 │   └── logger.py                 # metrics.jsonl, samples.jsonl, config.json, summary.json
@@ -135,6 +136,8 @@ model:
 data:
   path: data/processed/omi2_gsm8k_level.parquet   # falls back to streaming if missing
   stream_fallback_n: 2000
+  num_workers: 2         # DataLoader worker processes
+  pin_memory: true       # pinned host memory for faster host-to-GPU copies
   max_problem_chars: 1500
 grpo:
   batch_size: 1          # prompts per GPU per step
@@ -173,8 +176,8 @@ run:
   save_final: false
   summary_skip: 2        # warm-up steps excluded from averages
 profiling:
-  profile: false
-  wait: 2
+  level: standard        # minimal | standard | full (see §7)
+  wait: 2                # torch.profiler schedule, used at level full
   warmup: 1
   active: 2
   memory_snapshot: false
@@ -250,7 +253,17 @@ profiling:
 
 ## 7. Profiling and metrics
 
-**Always on** (cheap): `profiling/timers.py` — a context manager per phase that calls `torch.cuda.synchronize()` before and after, accumulates seconds, resets peak memory at entry and records `max_memory_allocated()` at exit. Logged per step to `metrics.jsonl`:
+**Profiling levels** (`profiling.level`):
+
+| Level | What is tracked | Overhead | Use for |
+|---|---|---|---|
+| `minimal` | Total step time, data wait, quality metrics; no per-phase CUDA syncs | ~0 | The overhead check only |
+| `standard` (default) | Everything below under "Always on" and "End-to-end coverage": phase timers with CUDA syncs, per-phase memory, `psutil` samples, logs | Expected well under 1% of a 7–12 s step | **All timing runs** |
+| `full` | `standard` plus the torch profiler (and the memory snapshot if `memory_snapshot: true`) | Can be tens of percent; large trace files | Deep-dive runs only, never timing runs |
+
+**Instrumentation overhead check** (once, early): run 30 steps at `minimal` and at `standard` with identical settings, on 1 GPU and on 2 GPUs, and report `overhead = (T_standard − T_minimal) / T_minimal`. This single number justifies using `standard` for every timing run.
+
+**Always on at `standard`** (cheap): `profiling/timers.py` — a context manager per phase that calls `torch.cuda.synchronize()` before and after, accumulates seconds, resets peak memory at entry and records `max_memory_allocated()` at exit. Logged per step to `metrics.jsonl`:
 
 - reward, format, correctness, zero-advantage fraction, loss, mean grad norm, skipped updates, loss scale, learning rate
 - response length mean/max, truncated fraction (no EOS), padding efficiency (useful decode slots / all slots)
@@ -259,7 +272,25 @@ profiling:
 
 Plus `samples.jsonl` (one response per step with gold, prediction, format, correct) and `summary.json` at the end (averages excluding `summary_skip` warm-up steps, phase fractions, peak memory by phase, first-5 vs last-5 quality, and the PASS/CHECK smoke-test verdict from the reference). Print one compact line per step on rank 0.
 
-**Opt-in torch.profiler** (`--set profiling.profile=true`; never combined with timing runs because of overhead):
+**End-to-end coverage: every second of the run is accounted for.** The phase timers cover the GRPO step; these additions cover everything around it, including data loading:
+
+| Stage | What to measure | How | Logged to |
+|---|---|---|---|
+| Offline data prep (CPU) | Wall time per stage (load, dedupe, verify, write), rows/s, worker count; optional sweep of `--workers` 1, 2, 4, 8, 16, 32 | Timestamps in `data/prepare.py` | `data/processed/<name>_stats.json` |
+| Startup | Process-group init, tokenizer, policy load, reference load, optimizer, dataset; first-step warm-up reported separately | Timestamps on every rank | `startup.json` in the run directory |
+| Data loading, per step | `t_data`: time the main process waits for the next batch (GPU starvation); `t_collate`: time spent in the worker's collate (chat template), measured inside the worker and returned with the batch | `perf_counter` in the loop and in `collate` | `metrics.jsonl` |
+| Host to GPU | Split the prep phase into `t_tokenize` and `t_h2d` (copies use `pin_memory` + `non_blocking`) | Phase timers | `metrics.jsonl` |
+| Reward on CPU | Split `t_reward` into `t_decode` (batch_decode) and `t_grade` (math-verify), plus advantages | Phase timers | `metrics.jsonl` |
+| Bookkeeping | `t_log` (metric reduction + file writes) and `t_ckpt` (checkpoint saves), both outside the step | `perf_counter` | `metrics.jsonl` |
+| Host resources | CPU utilization of the training process and its DataLoader workers; host memory (RSS) | `psutil`, sampled once per step on every rank | `metrics.jsonl` |
+| GPU utilization | Utilization and memory every second | `nvidia-smi` log from the sbatch script | `gpu_util.csv` |
+| Evaluation | Model load time, generation tokens/s, time per batch, total eval time, batch-size effect | Timers in `eval/evaluate.py` | `eval.json` |
+
+Accounting rule: per iteration, `t_data + t_step + t_log + t_ckpt` must equal the measured wall time; `summary.json` reports each share and an **unaccounted residual**, which should stay under 2%. Expected result: data loading is negligible at a few prompts per GPU (text only), so the analysis can state with evidence that the GPUs are never data-starved; CPU utilization matters more, because generation is CPU-overhead-bound.
+
+The torch profiler does not see DataLoader worker processes; their cost is covered by `t_collate` and `psutil`. For a Python-side view of where CPU time goes (Hugging Face `generate` bookkeeping, collate), an optional `py-spy record -o flame.svg --pid <rank0 pid> --duration 60` on a running job gives a flame graph.
+
+**torch.profiler at level `full`** (`--set profiling.level=full`; never used for timing runs because of overhead):
 
 ```python
 from torch.profiler import profile, schedule, ProfilerActivity, tensorboard_trace_handler
@@ -279,7 +310,29 @@ prof = profile(
 
 **GPU utilization:** every sbatch script starts `nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv -l 1 > $RUN_DIR/gpu_util.csv &` and stops it at the end. The cluster's `gpu-logs` tool is a second source.
 
-**Derived metrics** (computed in `analysis/`): with `T_N` = mean step time on N GPUs (excluding warm-up) and `T_1` from the **best** single-GPU configuration, speedup `S_N = T_1 / T_N`, efficiency `E_N = S_N / N`; communication fraction = NCCL time / step time; straggler idle per rank = `max_rank(t_rollout) - t_rollout(rank)`; async ceiling = `t_step / max(t_rollout, t_step - t_rollout)` (see §1, System design), reported per configuration.
+**Derived metrics** (computed in `analysis/`): with `T_N` = mean step time on N GPUs (excluding warm-up) and `T_1` from the **best** single-GPU configuration, speedup `S_N = T_1 / T_N`, efficiency `E_N = S_N / N`; data-wait fraction = `t_data / (t_data + t_step)`; communication fraction = NCCL time / step time; straggler idle per rank = `max_rank(t_rollout) - t_rollout(rank)`; async ceiling = `t_step / max(t_rollout, t_step - t_rollout)` (see §1, System design), reported per configuration.
+
+**Analysis tiers** (keeps the analysis manageable):
+
+| Tier | Metrics | Where it comes from | Used for |
+|---|---|---|---|
+| 1. Headline, every run | Step time, tokens/s, speedup, efficiency, phase shares, peak memory | `summary.json`, `analysis/compare_runs.py` | The main results |
+| 2. Explanations, when needed | Rollout imbalance, communication time and fraction, data-wait fraction, CPU utilization, async ceiling | `metrics.jsonl`, profiler NCCL summary | Explaining why a headline number looks the way it does |
+| 3. Deep dives, 2–3 runs only | Profiler traces, memory snapshots, optional py-spy flame graph | `profiling.level=full` runs | One representative run each at 1, 2 and 4 GPUs (2 if `multigpu` is pending) |
+
+Sanity-check metrics (`t_collate`, `t_h2d`, `t_log`, `t_ckpt`, host RSS) are confirmed negligible in one sentence each, not analyzed further unless they turn out large.
+
+**Report figures, fixed in advance** (`analysis/plots.py` generates all of them from the run directories, with no manual log reading):
+
+1. Speedup and parallel efficiency vs GPU count, strong and weak scaling, baseline and optimized.
+2. End-to-end time per iteration by component (data wait, each step phase, bookkeeping) for each configuration, as stacked bars.
+3. Peak GPU memory by phase, baseline vs chunked logprobs.
+4. Communication fraction vs GPU count, with and without bucket-size tuning and fp16 gradient compression.
+5. Rollout imbalance and per-GPU idle time vs GPU count (the straggler effect).
+6. Batch-size sweep: rollout tokens/s, step time and peak memory vs prompts per GPU.
+7. Reward and accuracy curves per step across GPU counts, plus held-out GSM8K accuracy.
+
+Plus one summary table (one row per configuration: step time, tokens/s, speedup, efficiency, communication fraction, peak memory, async ceiling, GSM8K accuracy) and the instrumentation-overhead number. The NVLink vs PCIe comparison is added as an extra panel only if L1 runs.
 
 ---
 
@@ -331,6 +384,7 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 | Experiment | Configurations | Partition |
 |---|---|---|
 | Parity check | New repo vs `reference/` on 1 GPU, 5 steps, same seed | `gpu-short` |
+| Instrumentation overhead | 30 steps at `minimal` vs `standard`, 1 and 2 GPUs | `gpu-short` |
 | Prompt difficulty | GSM8K-level pool vs MATH-heavy pool, 20 steps | `gpu-short` |
 | Batch-size sweep (P2) | 1 GPU, `batch_size` 1, 2, 3, … with and without P3 | `gpu-short` |
 | Chunked logprobs (P3) | 1 GPU and 2 GPUs, on/off | `gpu-short` |
@@ -339,7 +393,7 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 | Bucket size (P4), fp16 hook (P5) | 2 and 4 GPUs | `gpu-short`, `multigpu` |
 | All-reduce microbenchmark | `bench/allreduce_bench.py`, 1 MB to 1 GB, 2 and 4 GPUs on NVLink | `gpu-short`, `multigpu` |
 | Interconnect (L1, last preference) | 2 GPUs, NVLink vs PCIe | `gpu-short` |
-| Profiler traces | 1, 2, 4 GPUs, baseline and optimized | `gpu-short`, `multigpu` |
+| Profiler traces (tier 3) | One `full` run each at 1, 2 and 4 GPUs | `gpu-short`, `multigpu` |
 | Quality | ~200 steps on 1 and 4 GPUs, + `eval/evaluate.py` on GSM8K test | `gpu`, `multigpu` |
 
 **`scripts/slurm/`** (all `#SBATCH --ntasks=1`, torchrun spawns the workers; export `HF_HOME`, `TOKENIZERS_PARALLELISM=false`, `OMP_NUM_THREADS=$((SLURM_CPUS_PER_TASK / NPROC))`; log `nvidia-smi topo -m` and GPU utilization):
@@ -356,16 +410,16 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 | Date | Milestone | Done when |
 |---|---|---|
 | Wed Nov 11 | Repo scaffold, `configs/`, `data/` modules, pure functions (`rewards`, `advantages`, `loss`, `schedule`, masks) | `pytest tests -q` passes on the login node |
-| Thu Nov 12 | `train/` step loop, `profiling/timers.py` + `logger.py`, Slurm templates | 1-GPU 5-step run matches the reference (parity check) |
+| Thu Nov 12 | `train/` step loop, `profiling/timers.py` + `resources.py` + `logger.py` with end-to-end time accounting (data loading included) and the three profiling levels, Slurm templates | 1-GPU 5-step run matches the reference (parity check) |
 | Fri Nov 13 | `eval/` (grader, evaluate, check_accuracy); full `data/prepare.py` run on CPU | GSM8K-level parquet exists; grader self-test passes |
-| Sat Nov 14 | Prompt-difficulty runs; 1-GPU control for the 2-GPU format collapse; `profiling/profiler.py` | Accuracy on GSM8K-level pool clearly above 5%; first 1-GPU trace |
+| Sat Nov 14 | Prompt-difficulty runs; 1-GPU control for the 2-GPU format collapse; `profiling/profiler.py`; instrumentation-overhead check | Accuracy on GSM8K-level pool clearly above 5%; first 1-GPU trace; overhead number recorded |
 | Sun Nov 15 | Chunked logprobs (P3) + equivalence test | Chunked == full within 1e-4; `mem_update` drops |
 | Mon Nov 16 | Batch-size sweep (P2) on 1 GPU | Table of tok/s and memory vs batch; per-GPU batch chosen |
 | Tue Nov 17 | 2-GPU DDP on NVLink: strong/weak at N=2, all-reduce bench, bucket size (P4), fp16 hook (P5). **Access check:** if `multigpu` is not approved yet, plan the analysis at 1–2 GPUs and add 3–4 GPUs when access arrives | 2-GPU results logged |
 | Wed–Fri Nov 18–20 | 3–4 GPU scaling matrix (P1), ablations at 4 GPUs, profiler traces at 2 and 4 GPUs on `multigpu` V100s; if access is still pending, deepen the 1–2 GPU analysis instead | 1–4 GPU matrix complete (1–2 GPUs if `multigpu` is pending) |
 | Sat Nov 21 | Quality runs (~200 steps, 1 and 4 GPUs) + GSM8K eval | Accuracy comparable across GPU counts |
 | Sun Nov 22 | Optional/stretch items (O1, O2, S1, S2) if time, then L1 (NVLink vs PCIe) last; reruns of failed configs | — |
-| Mon Nov 23 | `analysis/plots.py`: scaling curves, phase breakdown, memory by phase, comm overhead, and NVLink vs PCIe only if L1 was run | All report figures generated from logs |
+| Mon Nov 23 | `analysis/plots.py`: the seven fixed figures and the summary table (§7) | All report figures generated from logs |
 | Tue Nov 24 | Code freeze, tag `v1.0`, copy `runs/` off `/courses` storage | Results archived; GPU work finished |
 | Nov 25 – Dec 1 | Code review, cleanup, README, report draft | — |
 | Dec 2 – Dec 7 | Slides, rehearsal, buffer | — |

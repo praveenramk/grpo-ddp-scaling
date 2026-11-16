@@ -7,6 +7,7 @@ data:
   stream_fallback_n: 2000
   max_problem_chars: 1500
   num_workers: 2         # DataLoader workers (reference default)
+  pin_memory: true       # pin tokenized prompts before the host-to-GPU copy
 grpo:
   batch_size: 1          # prompts per GPU per step
   K: 4                   # rollouts per prompt
@@ -44,8 +45,8 @@ run:
   save_final: false
   summary_skip: 2        # warm-up steps excluded from averages
 profiling:
-  profile: false
-  wait: 2
+  level: standard        # minimal (step time only) | standard (timing runs) | full (+ torch profiler)
+  wait: 2                # torch.profiler schedule, used at level full
   warmup: 1
   active: 2
-  memory_snapshot: false
+  memory_snapshot: false # level full only: CUDA memory snapshot of the first 3 steps

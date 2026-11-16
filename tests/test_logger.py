@@ -86,3 +86,25 @@ def test_async_ceiling_cases():
     for r in recs:
         del r["t_rollout"]
     assert math.isnan(summarize(recs, "x", 0, 4, 32.0)["async_ceiling"])
+
+
+def test_time_accounting_shares_and_residual():
+    acc = [{"t_data": 0.1, "t_step": 9.7, "t_log": 0.05, "t_ckpt": 0.0, "t_iter": 10.0}] * 4
+    s = summarize([rec(i) for i in range(4)], "x", 2, 4, 32.0, accounting=acc)
+    a = s["time_accounting"]
+    assert a["iteration_s"] == pytest.approx(10.0)
+    assert a["shares"]["step"] == pytest.approx(0.97)
+    assert a["residual_frac"] == pytest.approx(0.015)
+    assert verdicts(s, fp16=True)[-1][0] is True                 # 1.5% < 2%
+    bad = [dict(r, t_iter=11.0) for r in acc]
+    assert verdicts(summarize([rec(i) for i in range(4)], "x", 2, 4, 32.0, accounting=bad), True)[-1][0] is False
+
+
+def test_minimal_records_summarize_without_phase_keys():
+    recs = [{k: v for k, v in rec(i).items() if not k.startswith("mem_") and
+             (not k.startswith("t_") or k in ("t_step", "t_data"))} for i in range(4)]
+    s = summarize(recs, "x", 2, 4, 32.0)
+    assert math.isnan(s["peak_mem_gb"]) and math.isnan(s["async_ceiling"])
+    assert s["step_time_s"] == 10.0 and s["data_wait_frac"] == pytest.approx(0.01 / 10.01)
+    assert verdicts(s, fp16=True)[2][0] is True                  # memory check skipped, not failed
+    assert "roll" not in step_line(dict(recs[0], step=0, scale=1.0), 30)

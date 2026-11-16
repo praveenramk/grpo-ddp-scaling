@@ -84,6 +84,15 @@ def register_comm_hook(ddp: DDP, cfg) -> None:
     raise ValueError(f"unknown parallel.comm_hook {hook!r}")
 
 
+def broadcast_object(obj, st: DistState):
+    """Rank 0's value on every rank (used once at startup, e.g. for the run name)."""
+    if not st.dist_on:
+        return obj
+    box = [obj]
+    dist.broadcast_object_list(box, src=0)
+    return box[0]
+
+
 def reduce_metrics(m: dict, st: DistState) -> dict:
     """One cross-rank reduction per step: sum token counts; max for times (t_*), memory (mem_*)
     and *_max (the slowest rank sets the pace); mean for everything else.
@@ -91,7 +100,8 @@ def reduce_metrics(m: dict, st: DistState) -> dict:
     keys = sorted(m)
     if not st.dist_on:
         out = dict(m)
-        out["rollout_imbalance"] = 1.0
+        if "t_rollout" in m:          # absent at profiling.level=minimal
+            out["rollout_imbalance"] = 1.0
         return out
     # NCCL needs CUDA tensors; gloo (CPU tests) uses CPU tensors
     t = torch.tensor([float(m[k]) for k in keys], dtype=torch.float64, device=st.device)

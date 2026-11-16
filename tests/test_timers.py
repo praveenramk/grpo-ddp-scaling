@@ -32,3 +32,17 @@ def test_step_timer():
     with StepTimer(CPU) as t:
         time.sleep(0.01)
     assert t.elapsed >= 0.01
+
+
+def test_disabled_timer_records_nothing():
+    times, mems = {}, {}
+    with PhaseTimer("rollout", times, mems, CPU, enabled=False):
+        time.sleep(0.001)
+    assert times == {} and mems == {}
+
+
+def test_sub_timer_has_no_memory_entry():
+    times = {}
+    with PhaseTimer("tokenize", times, None, CPU):
+        pass
+    assert "tokenize" in times

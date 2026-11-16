@@ -1,0 +1,60 @@
+id,milestone,planned_date,area,task,done_when,status,completed_on,evidence,notes
+M1.1,M1 scaffold + pure functions,2026-11-11,repo,"Repo scaffold, .gitignore, README stub, requirements list",Layout of plan §2 exists,done,2026-11-13,commit 869a9c6,
+M1.2,M1 scaffold + pure functions,2026-11-11,config,"YAML config -> dataclasses, --set overrides, resolved-config round trip",test_config passes,done,2026-11-13,tests/test_config.py,
+M1.3,M1 scaffold + pure functions,2026-11-11,data,"data/dataset.py, samplers.py, prepare.py (code)",test_data passes,done,2026-11-13,tests/test_data.py,full prepare run is M3.5
+M1.4,M1 scaffold + pure functions,2026-11-11,train,"Pure functions: rewards, advantages, loss, schedule, masks, token logprobs",unit tests pass,done,2026-11-13,"tests/test_{rewards,advantages,loss,schedule,masks,logprobs}.py",
+M1.5,M1 scaffold + pure functions,2026-11-11,eval,eval/grader.py with normalize + self_test (pulled forward from M3),6 self-test pairs pass,done,2026-11-13,python -m eval.grader,rewards and eval share is_correct
+M1.6,M1 scaffold + pure functions,2026-11-11,tests,CPU tests pass on the Explorer login node,pytest tests -q green on Explorer,done,2026-11-14,79 passed on Explorer (PyTorch 2.14),
+M2.1,M2 training loop + instrumentation,2026-11-12,train,"train/train.py entry point, step.py (6 phases), rollout.generate, precision.py",CPU end-to-end test passes,code_ready,,"tests/test_step_cpu.py, tests/test_train_cpu.py",needs GPU run (M2.10)
+M2.2,M2 training loop + instrumentation,2026-11-12,parallel,"train/distributed.py: setup/teardown, DDP wrap, bucket_cap_mb, fp16 comm hook, reduce_metrics",gloo 2-rank tests pass,code_ready,,"tests/test_metrics.py, DDP test in test_step_cpu.py",
+M2.3,M2 training loop + instrumentation,2026-11-12,profiling,"profiling/timers.py + logger.py (config, metrics, samples, summary, verdicts)",tests pass,code_ready,,"tests/test_timers.py, tests/test_logger.py",
+M2.4,M2 training loop + instrumentation,2026-11-12,profiling,"profiling/resources.py (psutil CPU %, host RSS per step)",tests pass,code_ready,,tests/test_resources.py,
+M2.5,M2 training loop + instrumentation,2026-11-12,profiling,"End-to-end time accounting (data, step, log, ckpt, residual), startup_rank<r>.json, t_collate, prep/reward breakdowns",residual < 2% on a GPU run,code_ready,,tests/test_train_cpu.py,check residual in M2.11 output
+M2.6,M2 training loop + instrumentation,2026-11-12,profiling,Profiling levels minimal | standard | full,all three run on CPU,code_ready,,tests/test_train_cpu.py,
+M2.7,M2 training loop + instrumentation,2026-11-12,slurm,"Slurm templates: common.sh, train_{1,2,4}gpu, prep_cpu, parity, overhead",bash -n clean; real jobs run,code_ready,,,
+M2.8,M2 training loop + instrumentation,2026-11-12,analysis,"analysis/compare_runs.py, parity.py, overhead.py",tests pass,code_ready,,"tests/test_parity.py, tests/test_overhead.py",
+M2.9,M2 training loop + instrumentation,2026-11-12,env,psutil installed in the Explorer env; 96 tests pass on the login node,pytest tests -q = 96 passed,todo,,,$ENV/bin/python -c 'import psutil'
+M2.10,M2 training loop + instrumentation,2026-11-12,gpu-check,"Parity check: new code vs reference, 1 GPU, 5 steps (sbatch scripts/slurm/parity.sbatch)",analysis.parity prints PASS,todo,,,MILESTONE GATE
+M2.11,M2 training loop + instrumentation,2026-11-12,gpu-check,DDP smoke test: 10 steps on 2 GPUs (train_2gpu.sbatch),"no NaN, skips only early, peak < 28.8 GB, residual < 2%",todo,,,
+M3.1,M3 evaluation + data,2026-11-13,eval,"eval/evaluate.py: GSM8K test, greedy, batched, eval.json + eval_items.jsonl, timers",runs on a checkpoint,todo,,,
+M3.2,M3 evaluation + data,2026-11-13,eval,eval/check_accuracy.py (port of reference),runs on a run directory,todo,,,
+M3.3,M3 evaluation + data,2026-11-13,slurm,scripts/slurm/eval_1gpu.sbatch,real job runs,todo,,,
+M3.4,M3 evaluation + data,2026-11-13,eval,Grader self-test passes on Explorer,6 x [ok],done,2026-11-14,python -m eval.grader on Explorer,
+M3.5,M3 evaluation + data,2026-11-13,data,"Full data/prepare.py run (train_5M, gsm8k_level) on the short partition",parquet + stats JSON exist,todo,,,sbatch scripts/slurm/prep_cpu.sbatch --split train_5M --sources gsm8k_level
+M4.1,M4 difficulty + profiler + overhead,2026-11-14,experiment,"Prompt-difficulty runs: GSM8K-level vs MATH-heavy pool, 20 steps",GSM8K-level accuracy clearly above 5%,todo,,,
+M4.2,M4 difficulty + profiler + overhead,2026-11-14,experiment,1-GPU control for the 2-GPU format collapse (plan §12 open issue),cause explained or ruled out,todo,,,
+M4.3,M4 difficulty + profiler + overhead,2026-11-14,profiling,profiling/profiler.py + memory.py (pulled forward into M2),level=full writes traces,code_ready,,tests/test_profiler.py,
+M4.4,M4 difficulty + profiler + overhead,2026-11-14,experiment,First 1-GPU trace at profiling.level=full,trace + profiler_summary_rank0.txt,todo,,,
+M4.5,M4 difficulty + profiler + overhead,2026-11-14,experiment,"Instrumentation overhead: minimal vs standard, 1 GPU (overhead.sbatch)",overhead number recorded,todo,,,
+M4.6,M4 difficulty + profiler + overhead,2026-11-14,experiment,"Instrumentation overhead: minimal vs standard, 2 GPUs",overhead number recorded,todo,,,"sbatch --gres=gpu:v100-sxm2:2 --cpus-per-task=8 --export=ALL,NPROC=2 scripts/slurm/overhead.sbatch"
+M5.1,M5 chunked logprobs (P3),2026-11-15,train,token_logprobs_chunked (+ checkpointed training pass),matches full within 1e-4 (CPU test),todo,,,
+M5.2,M5 chunked logprobs (P3),2026-11-15,experiment,P3 on/off at 1 and 2 GPUs,mem_update drops,todo,,,
+M6.1,M6 batch-size sweep (P2),2026-11-16,experiment,"batch_size 1, 2, 3, ... on 1 GPU, with and without P3",table of tok/s and memory vs batch,todo,,,
+M6.2,M6 batch-size sweep (P2),2026-11-16,decision,Choose the per-GPU batch size for scaling runs,recorded in configs,todo,,,
+M7.1,M7 2-GPU DDP study,2026-11-17,bench,Port bench/allreduce_bench.py + two_gpu_check.py; scripts/slurm/bench_2gpu.sbatch,bench job runs,todo,,,
+M7.2,M7 2-GPU DDP study,2026-11-17,experiment,"All-reduce microbenchmark, 2 GPUs NVLink, 1 MB-1 GB",busbw table,todo,,,
+M7.3,M7 2-GPU DDP study,2026-11-17,experiment,Strong and weak scaling at N=2 (NVLink),runs logged,todo,,,
+M7.4,M7 2-GPU DDP study,2026-11-17,experiment,P4 bucket size 5 / 25 / 100 MB at 2 GPUs,step + NCCL time compared,todo,,,
+M7.5,M7 2-GPU DDP study,2026-11-17,experiment,P5 fp16 gradient compression at 2 GPUs,NCCL time + loss parity,todo,,,
+M7.6,M7 2-GPU DDP study,2026-11-17,decision,"multigpu access check; if pending, plan analysis at 1-2 GPUs",decision recorded,todo,,,
+M8.1,M8 3-4 GPU scaling,2026-11-18 to 2026-11-20,slurm,scripts/slurm/run_matrix.sh (CUDA_VISIBLE_DEVICES subsets in one allocation),matrix runs back to back,todo,,,
+M8.2,M8 3-4 GPU scaling,2026-11-18 to 2026-11-20,experiment,1-4 GPU strong + weak scaling matrix (P1) on multigpu,matrix complete (1-2 GPUs if pending),todo,,,
+M8.3,M8 3-4 GPU scaling,2026-11-18 to 2026-11-20,experiment,"Ablations at 4 GPUs (P4, P5)",runs logged,todo,,,
+M8.4,M8 3-4 GPU scaling,2026-11-18 to 2026-11-20,experiment,All-reduce microbenchmark at 4 GPUs,busbw table,todo,,,
+M8.5,M8 3-4 GPU scaling,2026-11-18 to 2026-11-20,experiment,Profiler traces (level=full) at 2 and 4 GPUs,NCCL time per rank,todo,,,
+M9.1,M9 quality,2026-11-21,experiment,Quality runs ~200 steps on 1 and 4 GPUs (save_final),ckpt_final exists,todo,,,
+M9.2,M9 quality,2026-11-21,experiment,GSM8K test eval of both checkpoints,accuracy comparable across GPU counts,todo,,,
+M10.1,M10 optional + stretch,2026-11-22,optional,O1 reuse PPO epoch 0 as old logprobs,step time saved measured,optional,,,
+M10.2,M10 optional + stretch,2026-11-22,optional,O2 overlap CPU reward with GPU logprobs,t_reward hidden,optional,,,
+M10.3,M10 optional + stretch,2026-11-22,optional,O3 DDP wrapper overhead on 1 GPU (force_ddp),overhead measured,optional,,,code path exists
+M10.4,M10 optional + stretch,2026-11-22,stretch,S1 micro-batching with no_sync,memory + syncs measured,optional,,,
+M10.5,M10 optional + stretch,2026-11-22,stretch,S2 length-aware prompt assignment,rollout imbalance measured,optional,,,
+M10.6,M10 optional + stretch,2026-11-22,last,L1 NVLink vs PCIe (last preference),NCCL time compared,optional,,,
+M10.7,M10 optional + stretch,2026-11-22,experiment,Reruns of failed configs,,todo,,,
+M11.1,M11 figures,2026-11-23,analysis,analysis/plots.py: 7 fixed figures + summary table (plan §7),all figures from logs,todo,,,
+M12.1,M12 code freeze,2026-11-24,repo,requirements.txt = pip freeze of the Explorer env,pinned file committed,todo,,,
+M12.2,M12 code freeze,2026-11-24,repo,"Code freeze, tag v1.0",tag pushed,todo,,,
+M12.3,M12 code freeze,2026-11-24,repo,Copy runs/ off /courses storage,copy verified,todo,,,
+M13.1,M13 review + report,2026-11-25 to 2026-12-01,report,"Code review, cleanup, README",,todo,,,
+M13.2,M13 review + report,2026-11-25 to 2026-12-01,report,Report draft,,todo,,,
+M14.1,M14 presentation,2026-12-02 to 2026-12-07,report,Slides and rehearsal,,todo,,,presentation Dec 8 or 11

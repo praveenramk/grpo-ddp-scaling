@@ -21,6 +21,8 @@ from train.rollout import build_masks, generate, valid_mask_from
 from train.schedule import get_lr
 
 PHASES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update"]
+# breakdown of prep and reward; reported as t_<name> but NOT part of sum(PHASES), so t_other is unaffected
+SUB_PHASES = ["tokenize", "h2d", "decode", "grade", "advantages"]
 
 
 def build_optimizer(model: torch.nn.Module, cfg) -> torch.optim.Optimizer:
@@ -67,17 +69,27 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
     g = cfg.grpo
     K = g.K
     autocast = ctx.autocast
-    times, mems = {}, {}
+    timed = cfg.profiling.level != "minimal"     # minimal: no per-phase syncs, only t_step
+    times, mems, sub = {}, {}, {}
+    pin = cfg.data.pin_memory and dev.type == "cuda"
 
     def phase(name):
-        return _Phase(name, times, mems, dev)
+        return _Phase(name, times, mems, dev, timed)
+
+    def subphase(name):
+        return PhaseTimer(name, sub, None, dev, enabled=timed)
 
     with StepTimer(dev) as step_timer:
-        # ---- prompt tokenization ----
+        # ---- prompt tokenization + host-to-GPU copy ----
         with phase("prep"):
-            enc = ctx.tokenizer(prompts, return_tensors="pt", padding=True)
-            input_ids = enc["input_ids"].to(dev)
-            prompt_mask = enc["attention_mask"].to(dev)
+            with subphase("tokenize"):
+                enc = ctx.tokenizer(prompts, return_tensors="pt", padding=True)
+                input_ids, prompt_mask = enc["input_ids"], enc["attention_mask"]
+                if pin:
+                    input_ids, prompt_mask = input_ids.pin_memory(), prompt_mask.pin_memory()
+            with subphase("h2d"):
+                input_ids = input_ids.to(dev, non_blocking=pin)
+                prompt_mask = prompt_mask.to(dev, non_blocking=pin)
             B, prompt_len = input_ids.shape
 
         # ---- rollouts: K samples per prompt ----
@@ -109,13 +121,16 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
 
         # ---- rewards & group-relative advantages (CPU) ----
         with phase("reward"):
-            texts = ctx.tokenizer.batch_decode(masks.resp, skip_special_tokens=True)
-            golds = [a for a in answers for _ in range(K)]
-            fmt, cor, preds = score_texts(texts, golds)
-            rewards = torch.tensor([f + c for f, c in zip(fmt, cor)], dtype=torch.float32).view(B, K)
-            adv, zero_adv_frac = group_advantages(rewards)
-            adv = adv.to(dev).unsqueeze(2).expand_as(logprobs_ref)
-            valid_mask = valid_mask_from(masks.action_mask, B, K)
+            with subphase("decode"):
+                texts = ctx.tokenizer.batch_decode(masks.resp, skip_special_tokens=True)
+            with subphase("grade"):
+                golds = [a for a in answers for _ in range(K)]
+                fmt, cor, preds = score_texts(texts, golds)
+            with subphase("advantages"):
+                rewards = torch.tensor([f + c for f, c in zip(fmt, cor)], dtype=torch.float32).view(B, K)
+                adv, zero_adv_frac = group_advantages(rewards)
+                adv = adv.to(dev).unsqueeze(2).expand_as(logprobs_ref)
+                valid_mask = valid_mask_from(masks.action_mask, B, K)
 
         # ---- PPO updates ----
         lr = get_lr(step, cfg.run.max_steps, cfg.optim.lr, cfg.optim.min_lr, cfg.optim.warmup_frac)
@@ -165,12 +180,16 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
         "rollout_tokens": resp_lens.sum().item(),
         "train_tokens": attn_mask.sum().item() * g.ppo_epochs,
         "t_step": t_step,
-        "t_other": t_step - sum(times.values()),   # per rank, before reduction
-        **{f"t_{k}": v for k, v in times.items()},
-        **{f"mem_{k}": v for k, v in mems.items()},
-        "mem_peak": max(mems.values()),
         "lr": lr,
     }
+    if timed:
+        local.update({
+            "t_other": t_step - sum(times.values()),   # per rank, before reduction; sub-phases excluded
+            **{f"t_{k}": v for k, v in times.items()},
+            **{f"t_{k}": v for k, v in sub.items()},
+            **{f"mem_{k}": v for k, v in mems.items()},
+            "mem_peak": max(mems.values()),
+        })
     sample = {"step": step, "gold": golds[0], "pred": preds[0], "format": fmt[0],
               "correct": cor[0] > 0, "response": texts[0][:1500]}
     return local, sample
@@ -179,8 +198,8 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
 class _Phase:
     """PhaseTimer + torch.profiler label in one context manager."""
 
-    def __init__(self, name, times, mems, device):
-        self.timer = PhaseTimer(name, times, mems, device)
+    def __init__(self, name, times, mems, device, enabled=True):
+        self.timer = PhaseTimer(name, times, mems, device, enabled=enabled)
         self.label = record_function(f"grpo/{name}")
 
     def __enter__(self):

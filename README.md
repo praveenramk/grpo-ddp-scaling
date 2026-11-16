@@ -38,7 +38,15 @@ $ENV/bin/torchrun --standalone --nproc_per_node=2 -m train.train --config config
 ```
 
 Each run writes `runs/<run_name>/` with `config.json` (resolved config + environment),
-`metrics.jsonl`, `samples.jsonl` and `summary.json`.
+`metrics.jsonl`, `samples.jsonl`, `summary.json` and `startup_rank<r>.json`.
+
+## Profiling levels (`--set profiling.level=...`)
+
+| Level | Measures | Use for |
+|---|---|---|
+| `minimal` | step time, data wait, quality only | the instrumentation-overhead check |
+| `standard` (default) | + CUDA-synced phase timers, per-phase peak memory, prep/reward breakdown, CPU and host memory (psutil), time accounting per iteration | all timing runs |
+| `full` | + torch.profiler traces, top-30 kernel table and NCCL time per rank (`profiler_*_rank<r>.*`); add `profiling.memory_snapshot=true` for a CUDA memory snapshot | a few deep-dive runs, never timing runs |
 
 ## Slurm (submit from the repo root; job logs go to `logs/`)
 
@@ -49,6 +57,7 @@ RUN_NAME=ddp2_sxm2 sbatch scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
 RUN_NAME=ddp2_pcie sbatch --gres=gpu:v100-pcie:2 scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
 RUN_NAME=ddp4      sbatch scripts/slurm/train_4gpu.sbatch                # multigpu partition
 sbatch scripts/slurm/parity.sbatch                                       # reference vs new code, 5 steps
+sbatch scripts/slurm/overhead.sbatch                                     # minimal vs standard, 30 steps, 1 GPU
 sbatch scripts/slurm/prep_cpu.sbatch --split train_5M --sources gsm8k_level
 ```
 
@@ -60,4 +69,12 @@ Arguments after the script name go to `train.train`. The scripts also save `job_
 ```bash
 $ENV/bin/python -m analysis.compare_runs runs/<a> runs/<b>
 $ENV/bin/python -m analysis.parity runs/parity_ref_<job> runs/parity_new_<job>
+$ENV/bin/python -m analysis.overhead runs/<minimal_run> runs/<standard_run>
 ```
+
+## Task tracker
+
+`docs/TASKS.csv` lists every task and milestone from `docs/PROJECT_PLAN.md` §8–§10, one row each.
+`status` is one of `done`, `code_ready` (built and CPU-tested, waiting for its GPU run), `todo`, or
+`optional`. When a task finishes, set `status=done`, fill `completed_on` (YYYY-MM-DD), and put the
+proof in `evidence` (a commit, a run directory, or a test).

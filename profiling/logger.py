@@ -13,6 +13,9 @@ from datetime import datetime
 import torch
 
 PHASE_NAMES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update", "other"]
+SUB_PHASE_NAMES = ["tokenize", "h2d", "decode", "grade", "advantages"]
+ACCOUNT_PARTS = ["data", "step", "log", "ckpt"]
+RESIDUAL_TOL = 0.02          # unaccounted share of the iteration time (plan §7)
 PRINT_PHASES = [("roll", "rollout"), ("old", "old_logprobs"), ("ref", "ref_logprobs"),
                 ("rew", "reward"), ("upd", "update")]
 
@@ -84,13 +87,16 @@ class RunLogger:
 
 
 def step_line(m: dict, max_steps: int) -> str:
-    frac = {short: 100 * m[f"t_{k}"] / m["t_step"] for short, k in PRINT_PHASES}
-    return (f"step {m['step'] + 1:3d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
+    head = (f"step {m['step'] + 1:3d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
             f"acc {m['correct']:.2f} zero-adv {m['zero_adv_frac']:.2f} | loss {m['loss']:+.4f} "
             f"gnorm {m['grad_norm']:.3f} scale {m['scale']:.0f} skip {int(m['skipped_updates'])} | "
-            f"{m['t_step']:.1f}s (" + " ".join(f"{s} {v:.0f}%" for s, v in frac.items()) + ") | "
-            f"{m['rollout_tok_per_s']:.0f} roll tok/s | len {m['resp_len_mean']:.0f} "
-            f"trunc {m['truncated_frac']:.2f} | peak {m['mem_peak']:.1f} GB")
+            f"{m['t_step']:.1f}s")
+    tail = f" | len {m['resp_len_mean']:.0f} trunc {m['truncated_frac']:.2f}"
+    if "t_rollout" not in m:   # profiling.level=minimal: no phase times
+        return head + tail
+    frac = {short: 100 * m[f"t_{k}"] / m["t_step"] for short, k in PRINT_PHASES}
+    return (head + " (" + " ".join(f"{s} {v:.0f}%" for s, v in frac.items()) + ") | "
+            f"{m['rollout_tok_per_s']:.0f} roll tok/s" + tail + f" | peak {m['mem_peak']:.1f} GB")
 
 
 def _mean(recs: list[dict], k: str) -> float:
@@ -106,22 +112,38 @@ def async_ceiling(t_step: float, t_rollout: float) -> float:
     return t_step / max(t_rollout, t_step - t_rollout)
 
 
+def time_accounting(accounting: list[dict]) -> dict:
+    """Mean seconds per iteration of each part, their shares, and the unaccounted residual."""
+    iter_s = _mean(accounting, "t_iter")
+    parts = {p: _mean(accounting, f"t_{p}") for p in ACCOUNT_PARTS}
+    residual = iter_s - sum(parts.values())
+    shares = {p: v / iter_s for p, v in parts.items()} if iter_s > 0 else {}
+    return {"iteration_s": iter_s, "parts_s": parts, "shares": shares, "residual_s": residual,
+            "residual_frac": residual / iter_s if iter_s > 0 else float("nan")}
+
+
 def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs: int,
-              gpu_mem_gb: float | None) -> dict:
-    """Averages exclude the first `summary_skip` steps (when there are more steps than that)."""
+              gpu_mem_gb: float | None, accounting: list[dict] | None = None) -> dict:
+    """Averages exclude the first `summary_skip` steps (when there are more steps than that).
+    Phase, memory and resource entries are NaN/absent for profiling.level=minimal runs."""
     skip = summary_skip if len(records) > summary_skip else 0
     rs = records[skip:]
     head, tail = records[:5], records[-5:]
     step_time = _mean(rs, "t_step")
-    return {
+    data_wait = _mean(rs, "t_data")
+    mem_peaks = [r["mem_peak"] for r in records if "mem_peak" in r]
+    out = {
         "run_name": run_name, "steps": len(records), "summary_excludes_first_steps": skip,
-        "step_time_s": step_time, "data_wait_s": _mean(rs, "t_data"),
+        "step_time_s": step_time, "data_wait_s": data_wait,
+        "data_wait_frac": data_wait / (data_wait + step_time) if step_time > 0 else float("nan"),
+        "collate_s": _mean(rs, "t_collate"),
         "phase_time_s": {p: _mean(rs, f"t_{p}") for p in PHASE_NAMES},
+        "sub_phase_time_s": {p: _mean(rs, f"t_{p}") for p in SUB_PHASE_NAMES},
         "phase_frac": {p: _mean(rs, f"t_{p}") / step_time for p in PHASE_NAMES},
         "rollout_tok_per_s": _mean(rs, "rollout_tok_per_s"), "train_tok_per_s": _mean(rs, "train_tok_per_s"),
         "rollout_imbalance": _mean(rs, "rollout_imbalance"),
         "async_ceiling": async_ceiling(step_time, _mean(rs, "t_rollout")),
-        "peak_mem_gb": max(r["mem_peak"] for r in records), "gpu_mem_gb": gpu_mem_gb,
+        "peak_mem_gb": max(mem_peaks) if mem_peaks else float("nan"), "gpu_mem_gb": gpu_mem_gb,
         "peak_mem_by_phase_gb": {p: max(r.get(f"mem_{p}", 0.0) for r in records) for p in PHASE_NAMES[:-1]},
         "skipped_updates": int(sum(r["skipped_updates"] for r in records)),
         "total_updates": len(records) * ppo_epochs,
@@ -132,35 +154,62 @@ def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs:
         "correct_first5": _mean(head, "correct"), "correct_last5": _mean(tail, "correct"),
         "zero_adv_frac": _mean(rs, "zero_adv_frac"), "truncated_frac": _mean(rs, "truncated_frac"),
         "resp_len_mean": _mean(rs, "resp_len_mean"), "pad_efficiency": _mean(rs, "pad_efficiency"),
+        "cpu_util_main": _mean(rs, "cpu_util_main"), "cpu_util_workers": _mean(rs, "cpu_util_workers"),
+        "host_rss_gb_max": max([r["host_rss_gb_max"] for r in records if "host_rss_gb_max" in r],
+                               default=float("nan")),
     }
+    if accounting:
+        out["time_accounting"] = time_accounting(accounting[skip:] or accounting)
+    return out
 
 
 def verdicts(summary: dict, fp16: bool) -> list[tuple[bool, str]]:
     """The smoke-test checks from the reference: (ok, description)."""
     s = summary
     skip_rate = s["skipped_updates"] / max(s["total_updates"], 1)
-    mem_ok = s["gpu_mem_gb"] is None or s["peak_mem_gb"] < 0.9 * s["gpu_mem_gb"]
+    mem_ok = s["gpu_mem_gb"] is None or not math.isfinite(s["peak_mem_gb"]) or s["peak_mem_gb"] < 0.9 * s["gpu_mem_gb"]
     gpu_mem = f"{s['gpu_mem_gb']:.0f}" if s["gpu_mem_gb"] else "?"
-    return [
+    out = [
         (s["nonfinite_loss_steps"] == 0, f"no NaN/inf loss ({s['nonfinite_loss_steps']} bad steps)"),
         (skip_rate <= 0.10, f"skipped updates {s['skipped_updates']}/{s['total_updates']} "
                             f"({100 * skip_rate:.0f}%; occasional skips are normal in fp16)"
                             + (f" | final loss scale {s['final_scale']:.0f}" if fp16 else "")),
-        (mem_ok, f"peak memory {s['peak_mem_gb']:.1f} / {gpu_mem} GB"),
+        (mem_ok, f"peak memory {s['peak_mem_gb']:.1f} / {gpu_mem} GB"
+                 + (" (not measured at level minimal)" if not math.isfinite(s["peak_mem_gb"]) else "")),
         (s["format_last5"] >= s["format_first5"],
          f"format reward not falling ({s['format_first5']:.2f} -> {s['format_last5']:.2f}; "
          f"correctness may stay flat in 20 steps)"),
     ]
+    acc = s.get("time_accounting")
+    if acc and math.isfinite(acc["residual_frac"]):
+        out.append((abs(acc["residual_frac"]) < RESIDUAL_TOL,
+                     f"unaccounted time {100 * acc['residual_frac']:.1f}% of each iteration "
+                     f"(limit {100 * RESIDUAL_TOL:.0f}%)"))
+    return out
 
 
 def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
     s = summary
+    phases_timed = math.isfinite(s["phase_time_s"]["rollout"])    # False at profiling.level=minimal
     print("\n================ summary ================")
-    print(f"step time {s['step_time_s']:.1f}s (excluding first {s['summary_excludes_first_steps']} steps) | "
-          f"rollout {s['rollout_tok_per_s']:.0f} tok/s | train {s['train_tok_per_s']:.0f} tok/s | "
-          f"async ceiling {s['async_ceiling']:.2f}x")
-    print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in PHASE_NAMES))
-    print("peak memory by phase (GB): " + ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items()))
+    line = f"step time {s['step_time_s']:.1f}s (excluding first {s['summary_excludes_first_steps']} steps)"
+    if phases_timed:
+        line += (f" | rollout {s['rollout_tok_per_s']:.0f} tok/s | train {s['train_tok_per_s']:.0f} tok/s | "
+                 f"async ceiling {s['async_ceiling']:.2f}x")
+    print(line)
+    if phases_timed:
+        print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in PHASE_NAMES))
+        print("peak memory by phase (GB): " +
+              ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items()))
+    acc = s.get("time_accounting")
+    if acc:
+        line = (f"per iteration {acc['iteration_s']:.2f}s: " +
+                ", ".join(f"{p} {100 * v:.1f}%" for p, v in acc["shares"].items()) +
+                f", unaccounted {100 * acc['residual_frac']:.1f}% | data wait {100 * s['data_wait_frac']:.2f}%")
+        if math.isfinite(s["cpu_util_main"]):
+            line += (f" | CPU main {s['cpu_util_main']:.0f}% workers {s['cpu_util_workers']:.0f}% | "
+                     f"host RSS {s['host_rss_gb_max']:.1f} GB")
+        print(line)
     print(f"reward {s['reward_first5']:.2f} -> {s['reward_last5']:.2f} | "
           f"format {s['format_first5']:.2f} -> {s['format_last5']:.2f} | "
           f"accuracy {s['correct_first5']:.2f} -> {s['correct_last5']:.2f}")

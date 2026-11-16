@@ -48,7 +48,8 @@ def test_overlay_file_and_overrides(tmp_path):
 
 @pytest.mark.parametrize("bad", ["grpo.nope=1", "nosection.K=1", "grpo.K=abc", "grpo.K=1.5",
                                  "memory.chunked_logprobs=maybe", "precision.mode=bf16",
-                                 "parallel.comm_hook=int8", "grpo.K", "K=4", "grpo.K=null"])
+                                 "parallel.comm_hook=int8", "grpo.K", "K=4", "grpo.K=null",
+                                 "profiling.level=deep", "profiling.profile=true"])
 def test_bad_overrides_raise(bad):
     with pytest.raises((KeyError, ValueError)):
         load_config([], [bad])

@@ -6,10 +6,16 @@
 Setup order (seed -> tokenizer -> policy -> reference -> DDP -> optimizer -> data) follows
 reference/grpo_train_v100.py so the RNG state, and therefore the data order and the first
 rollouts, match the reference on the parity check.
+
+Time accounting per iteration (plan §7): wall = t_data + t_step + t_log + t_ckpt + residual.
+t_log and t_ckpt of an iteration are only known after its metrics line is written, so each line
+carries the previous iteration's values (t_log_prev, t_ckpt_prev, t_iter_prev); summary.json uses
+the complete in-memory record. These are rank-0 values (rank 0 does the logging I/O).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 
@@ -22,26 +28,57 @@ from data.dataset import ProblemDataset, make_collate
 from data.samplers import infinite_batches, make_sampler
 from profiling.logger import (RunLogger, collect_env, default_run_name, print_summary, step_line,
                               summarize)
+from profiling.memory import MemorySnapshot
+from profiling.profiler import make_profiler, write_profiler_outputs
+from profiling.resources import ResourceSampler
+from profiling.timers import sync
 from train.config import add_config_args, load_config, to_dict
-from train.distributed import reduce_metrics, seed_everything, setup, teardown, wrap_ddp
+from train.distributed import (broadcast_object, reduce_metrics, seed_everything, setup, teardown,
+                               wrap_ddp)
 from train.precision import autocast_ctx, make_scaler, policy_dtype, ref_dtype, use_fp16
 from train.rollout import build_eos_ids
 from train.step import StepContext, build_optimizer, check_unimplemented, grpo_step
 
 
-def load_models(cfg, device):
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+class Startup:
+    """Timestamps of the startup stages on this rank -> startup_rank{r}.json."""
+
+    def __init__(self, device):
+        self.device, self.t0, self.last, self.stages = device, time.perf_counter(), time.perf_counter(), {}
+
+    def mark(self, name: str) -> None:
+        sync(self.device)
+        now = time.perf_counter()
+        self.stages[name] = now - self.last
+        self.last = now
+
+    def total(self) -> float:
+        return time.perf_counter() - self.t0
+
+
+def load_tokenizer(cfg):
+    from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.name)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
+def load_policy(cfg, device):
+    from transformers import AutoModelForCausalLM
     policy = AutoModelForCausalLM.from_pretrained(cfg.model.name, dtype=policy_dtype()).to(device)
     policy.train()
+    return policy
+
+
+def load_reference(cfg, device):
+    from transformers import AutoModelForCausalLM
     ref_model = AutoModelForCausalLM.from_pretrained(cfg.model.name, dtype=ref_dtype(cfg)).to(device)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad = False
-    return tokenizer, policy, ref_model
+    return ref_model
 
 
 def save_checkpoint(model, tokenizer, path: str) -> None:
@@ -54,76 +91,137 @@ def main(argv=None):
     cfg = load_config(args.config, args.overrides)
     check_unimplemented(cfg)
 
+    t_launch = time.perf_counter()
     st = setup(cfg)
+    startup = Startup(st.device)
+    startup.t0 = t_launch
+    startup.mark("process_group")
     seed_everything(cfg.run.seed + st.rank)
     fp16 = use_fp16(cfg)
     if fp16 and st.device.type != "cuda":
         raise RuntimeError("precision.mode=fp16 needs a GPU; use --set precision.mode=fp32 on CPU")
 
-    # ---- models ----
-    tokenizer, policy, ref_model = load_models(cfg, st.device)
+    # ---- models (same order as the reference) ----
+    tokenizer = load_tokenizer(cfg)
+    startup.mark("tokenizer")
+    policy = load_policy(cfg, st.device)
+    startup.mark("policy_load")
+    ref_model = load_reference(cfg, st.device)
+    startup.mark("reference_load")
     eos_ids = build_eos_ids(policy.generation_config.eos_token_id, tokenizer.eos_token_id)
     eos_tensor = torch.tensor(eos_ids, device=st.device)
     policy_core = policy
     policy = wrap_ddp(policy, cfg, st)
+    startup.mark("ddp_wrap")
     optimizer = build_optimizer(policy, cfg)
     optimizer.zero_grad(set_to_none=True)
     scaler = make_scaler(cfg)
+    startup.mark("optimizer")
 
     # ---- data ----
     dataset = ProblemDataset.from_path(cfg.data.path, cfg.data.stream_fallback_n, cfg.data.max_problem_chars)
     need = cfg.grpo.batch_size * st.world_size
     assert len(dataset) >= need, f"only {len(dataset)} problems; need batch_size x world_size = {need}"
     sampler = make_sampler(dataset, st.world_size, st.rank, st.dist_on)
+    workers = cfg.data.num_workers
     loader = DataLoader(dataset, batch_size=cfg.grpo.batch_size, sampler=sampler, shuffle=sampler is None,
-                        collate_fn=make_collate(tokenizer), num_workers=cfg.data.num_workers, drop_last=True)
+                        collate_fn=make_collate(tokenizer), num_workers=workers, drop_last=True,
+                        persistent_workers=workers > 0)
+    startup.mark("dataset")
 
-    # ---- logging ----
-    run_name = default_run_name(cfg, st.world_size)
+    # ---- logging (one run directory, named by rank 0) ----
+    run_name = broadcast_object(default_run_name(cfg, st.world_size), st)
     run_dir = os.path.join(cfg.run.out_dir, run_name)
+    os.makedirs(run_dir, exist_ok=True)
     log = RunLogger(run_dir, st.master)
     env = collect_env(st, cfg, policy_core, tokenizer, dataset.source, len(dataset), eos_ids)
     log.write_config(run_name, to_dict(cfg), env)
     if st.master:
         g = cfg.grpo
         print(f"run {run_name} | {env['gpu']} x{st.world_size} | {cfg.precision.mode} | ddp={st.use_ddp} | "
-              f"{env['n_params'] / 1e6:.0f}M params | {len(dataset)} problems | {cfg.run.max_steps} steps")
+              f"{env['n_params'] / 1e6:.0f}M params | {len(dataset)} problems | {cfg.run.max_steps} steps | "
+              f"profiling {cfg.profiling.level}")
         print(f"per GPU per step: {g.batch_size} prompts x {g.K} rollouts, max {g.max_new_tokens} new tokens, "
               f"{g.ppo_epochs} PPO epochs", flush=True)
+    startup.mark("logging_setup")
 
     ctx = StepContext(cfg=cfg, st=st, policy=policy, policy_core=policy_core, ref_model=ref_model,
                       tokenizer=tokenizer, optimizer=optimizer, scaler=scaler, eos_ids=eos_ids,
                       eos_tensor=eos_tensor, autocast=autocast_ctx(cfg), fp16=fp16)
+    resources = ResourceSampler() if cfg.profiling.level != "minimal" else None
+    prof = make_profiler(cfg, run_dir, st.rank, st.device)
+    snapshot = MemorySnapshot(cfg, run_dir, st.rank, st.device)
+    startup_total = startup.total()
 
     # ---- training loop ----
-    records = []
+    records, accounting = [], []
+    prev = None                       # (t_log, t_ckpt, t_iter) of the previous iteration
     data_iter = infinite_batches(loader, sampler)
-    t_prev = time.perf_counter()
+    snapshot.start()
+    if prof is not None:
+        prof.start()
     for step in range(cfg.run.max_steps):
-        prompts, answers = next(data_iter)
-        t_data = time.perf_counter() - t_prev
+        t_iter0 = time.perf_counter()
+        prompts, answers, t_collate = next(data_iter)
+        t_data = time.perf_counter() - t_iter0
 
         local, sample = grpo_step(ctx, prompts, answers, step)
         local["t_data"] = t_data
-        m = reduce_metrics(local, st)
-        m["rollout_tok_per_s"] = m["rollout_tokens"] / max(m["t_rollout"], 1e-9)
-        m["train_tok_per_s"] = m["train_tokens"] / max(m["t_update"], 1e-9)
-        m.update(step=step, lr=local["lr"], scale=scaler.get_scale() if fp16 else 1.0)
+        local["t_collate"] = t_collate
+        if resources is not None:
+            local.update(resources.sample())
 
+        t_log0 = time.perf_counter()
+        m = reduce_metrics(local, st)
+        if "t_rollout" in m:
+            m["rollout_tok_per_s"] = m["rollout_tokens"] / max(m["t_rollout"], 1e-9)
+        if "t_update" in m:
+            m["train_tok_per_s"] = m["train_tokens"] / max(m["t_update"], 1e-9)
+        m.update(step=step, lr=local["lr"], scale=scaler.get_scale() if fp16 else 1.0)
+        if prev is not None:
+            m.update(t_log_prev=prev[0], t_ckpt_prev=prev[1], t_iter_prev=prev[2])
         if st.master:
             records.append(m)
             log.log_metrics(m)
             log.log_sample(sample)
             print(step_line(m, cfg.run.max_steps), flush=True)
-            if cfg.run.save_every and (step + 1) % cfg.run.save_every == 0:
-                save_checkpoint(policy_core, tokenizer, os.path.join(run_dir, f"ckpt_step{step + 1}"))
-        t_prev = time.perf_counter()
+        t_log = time.perf_counter() - t_log0
+
+        t_ckpt0 = time.perf_counter()
+        if st.master and cfg.run.save_every and (step + 1) % cfg.run.save_every == 0:
+            save_checkpoint(policy_core, tokenizer, os.path.join(run_dir, f"ckpt_step{step + 1}"))
+        t_ckpt = time.perf_counter() - t_ckpt0
+
+        if prof is not None:
+            prof.step()
+        snapshot.after_step(step)
+        t_iter = time.perf_counter() - t_iter0
+        accounting.append({"t_data": t_data, "t_step": local["t_step"], "t_log": t_log,
+                           "t_ckpt": t_ckpt, "t_iter": t_iter})
+        prev = (t_log, t_ckpt, t_iter)
+        if step == 0:
+            first = {"startup_total_s": startup_total, "stages_s": startup.stages,
+                     "first_step_s": local["t_step"], "first_iteration_s": t_iter,
+                     "rank": st.rank, "world_size": st.world_size}
+            with open(os.path.join(run_dir, f"startup_rank{st.rank}.json"), "w") as f:
+                json.dump(first, f, indent=2)
+
+    if prof is not None:
+        prof.stop()
+        write_profiler_outputs(prof, cfg, run_dir, st.rank)
+    snapshot.stop()
 
     # ---- summary ----
     if st.master and records:
+        t_final = 0.0
         if cfg.run.save_final:
+            t0 = time.perf_counter()
             save_checkpoint(policy_core, tokenizer, os.path.join(run_dir, "ckpt_final"))
-        summary = summarize(records, run_name, cfg.run.summary_skip, cfg.grpo.ppo_epochs, env["gpu_mem_gb"])
+            t_final = time.perf_counter() - t0
+        summary = summarize(records, run_name, cfg.run.summary_skip, cfg.grpo.ppo_epochs, env["gpu_mem_gb"],
+                            accounting=accounting)
+        summary.update(profiling_level=cfg.profiling.level, startup_total_s=startup_total,
+                       final_checkpoint_s=t_final)
         log.write_summary(summary)
         print_summary(summary, fp16, run_dir)
     teardown(st)
