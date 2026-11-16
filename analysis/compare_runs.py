@@ -13,6 +13,7 @@ ROWS = [
     ("% old+ref logprobs", lambda s: f"{100 * (s['phase_frac']['old_logprobs'] + s['phase_frac']['ref_logprobs']):.0f}"),
     ("% update", lambda s: f"{100 * s['phase_frac']['update']:.0f}"),
     ("rollout imbalance", lambda s: f"{s.get('rollout_imbalance', float('nan')):.2f}"),
+    ("async ceiling (x)", lambda s: f"{s.get('async_ceiling', float('nan')):.2f}"),
     ("peak memory (GB)", lambda s: f"{s['peak_mem_gb']:.1f}"),
     ("skipped updates", lambda s: f"{s['skipped_updates']}/{s['total_updates']}"),
     ("reward first5 -> last5", lambda s: f"{s['reward_first5']:.2f} -> {s['reward_last5']:.2f}"),

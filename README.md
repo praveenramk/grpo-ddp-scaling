@@ -45,6 +45,7 @@ Each run writes `runs/<run_name>/` with `config.json` (resolved config + environ
 ```bash
 RUN_NAME=fp16_1gpu sbatch scripts/slurm/train_1gpu.sbatch --set run.max_steps=20
 RUN_NAME=ddp2_sxm2 sbatch scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
+# L1 (last preference): same 2-GPU config on a PCIe node, for the NVLink vs PCIe comparison
 RUN_NAME=ddp2_pcie sbatch --gres=gpu:v100-pcie:2 scripts/slurm/train_2gpu.sbatch --set run.max_steps=10
 RUN_NAME=ddp4      sbatch scripts/slurm/train_4gpu.sbatch                # multigpu partition
 sbatch scripts/slurm/parity.sbatch                                       # reference vs new code, 5 steps

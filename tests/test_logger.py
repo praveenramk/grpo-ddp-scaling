@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from profiling.logger import RunLogger, step_line, summarize, verdicts
+from profiling.logger import RunLogger, async_ceiling, step_line, summarize, verdicts
 
 PHASES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update", "other"]
 
@@ -69,3 +69,20 @@ def test_run_logger_files(tmp_path):
 def test_step_line_formats():
     line = step_line(rec(0), 30)
     assert line.startswith("step   1/30") and "roll" in line and "GB" in line
+
+
+def test_async_ceiling_in_summary():
+    s = summarize([rec(i) for i in range(10)], "x", 2, 4, 32.0)
+    t_roll = 10.0 / len(PHASES)                      # rollout is the smaller part here
+    assert s["async_ceiling"] == pytest.approx(10.0 / (10.0 - t_roll))
+
+
+def test_async_ceiling_cases():
+    assert async_ceiling(11.6, 6.4) == pytest.approx(11.6 / 6.4)   # rollout dominates
+    assert async_ceiling(10.0, 5.0) == pytest.approx(2.0)          # perfect halves: best case
+    assert math.isnan(async_ceiling(10.0, 0.0))
+    assert math.isnan(async_ceiling(float("nan"), 3.0))
+    recs = [rec(i) for i in range(3)]
+    for r in recs:
+        del r["t_rollout"]
+    assert math.isnan(summarize(recs, "x", 0, 4, 32.0)["async_ceiling"])

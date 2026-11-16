@@ -98,6 +98,14 @@ def _mean(recs: list[dict], k: str) -> float:
     return sum(vals) / len(vals) if vals else float("nan")
 
 
+def async_ceiling(t_step: float, t_rollout: float) -> float:
+    """Upper bound on the speedup if generation and training overlapped perfectly (plan §1):
+    t_step / max(t_rollout, t_step - t_rollout). NaN if either time is missing or not positive."""
+    if not (math.isfinite(t_step) and math.isfinite(t_rollout)) or t_step <= 0 or t_rollout <= 0:
+        return float("nan")
+    return t_step / max(t_rollout, t_step - t_rollout)
+
+
 def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs: int,
               gpu_mem_gb: float | None) -> dict:
     """Averages exclude the first `summary_skip` steps (when there are more steps than that)."""
@@ -112,6 +120,7 @@ def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs:
         "phase_frac": {p: _mean(rs, f"t_{p}") / step_time for p in PHASE_NAMES},
         "rollout_tok_per_s": _mean(rs, "rollout_tok_per_s"), "train_tok_per_s": _mean(rs, "train_tok_per_s"),
         "rollout_imbalance": _mean(rs, "rollout_imbalance"),
+        "async_ceiling": async_ceiling(step_time, _mean(rs, "t_rollout")),
         "peak_mem_gb": max(r["mem_peak"] for r in records), "gpu_mem_gb": gpu_mem_gb,
         "peak_mem_by_phase_gb": {p: max(r.get(f"mem_{p}", 0.0) for r in records) for p in PHASE_NAMES[:-1]},
         "skipped_updates": int(sum(r["skipped_updates"] for r in records)),
@@ -148,7 +157,8 @@ def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
     s = summary
     print("\n================ summary ================")
     print(f"step time {s['step_time_s']:.1f}s (excluding first {s['summary_excludes_first_steps']} steps) | "
-          f"rollout {s['rollout_tok_per_s']:.0f} tok/s | train {s['train_tok_per_s']:.0f} tok/s")
+          f"rollout {s['rollout_tok_per_s']:.0f} tok/s | train {s['train_tok_per_s']:.0f} tok/s | "
+          f"async ceiling {s['async_ceiling']:.2f}x")
     print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in PHASE_NAMES))
     print("peak memory by phase (GB): " + ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items()))
     print(f"reward {s['reward_first5']:.2f} -> {s['reward_last5']:.2f} | "
