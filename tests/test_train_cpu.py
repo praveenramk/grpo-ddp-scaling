@@ -9,6 +9,9 @@ import pytest
 pytest.importorskip("transformers")
 
 import train.train as train_mod
+from profiling.resources import psutil as _psutil
+
+HAVE_PSUTIL = _psutil is not None
 from tests.test_step_cpu import StubTokenizer, tiny_model
 
 
@@ -64,9 +67,12 @@ def test_main_writes_all_run_files(tmp_path, monkeypatch):
 def test_standard_level_accounting_and_breakdown(tmp_path, monkeypatch):
     run, metrics, summary = run_main(tmp_path, monkeypatch, steps=4)
     m = metrics[-1]
-    for k in ["t_tokenize", "t_h2d", "t_decode", "t_grade", "t_advantages", "t_collate",
-              "cpu_util_main", "host_rss_gb_max"]:
+    for k in ["t_tokenize", "t_h2d", "t_decode", "t_grade", "t_advantages", "t_collate"]:
         assert k in m, k
+    if HAVE_PSUTIL:            # without psutil the run works and just omits the host-resource keys
+        assert "cpu_util_main" in m and "host_rss_gb_max" in m
+    else:
+        assert "cpu_util_main" not in m
     assert m["t_tokenize"] + m["t_h2d"] <= m["t_prep"] + 1e-6
     assert m["t_decode"] + m["t_grade"] + m["t_advantages"] <= m["t_reward"] + 1e-6
     assert "t_log_prev" not in metrics[0] and all("t_iter_prev" in r for r in metrics[1:])

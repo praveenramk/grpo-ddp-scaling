@@ -50,7 +50,8 @@ def setup(cfg, backend: str | None = None) -> DistState:
 
 def teardown(st: DistState) -> None:
     if st.dist_on and dist.is_initialized():
-        dist.barrier()
+        # naming the device avoids NCCL's "barrier(): using the device under current context" warning
+        dist.barrier(device_ids=[st.local_rank]) if st.device.type == "cuda" else dist.barrier()
         dist.destroy_process_group()
 
 

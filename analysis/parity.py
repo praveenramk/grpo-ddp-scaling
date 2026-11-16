@@ -2,9 +2,14 @@
 
     python -m analysis.parity runs/parity_ref runs/parity_new
 
-Generation sampling may diverge slightly between the two, so rewards are shown side by side
-but not required to match. Checks: same data order (gold answer per step), losses agree in sign
-and magnitude (within 2x), mean phase times within 10% (excluding step 0), peak memory within 10%.
+Sampling can diverge between the two runs after a few steps (GPU kernels are not bit-exact), and
+from then on they train on different responses. So the loss check is split at the first step
+whose rollouts differ (different reward or different logged response):
+  - before it, losses must match closely (same rollouts -> same computation);
+  - after it, losses are shown but not compared.
+If the very first step already differs, the loose check (same sign, within 2x) is used instead.
+Other checks: same data order (gold answer per step), mean phase times within 10% (excluding
+step 0), peak memory within 10%.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ TIME_TOL = 0.10
 MEM_TOL = 0.10
 LOSS_RATIO = 2.0
 LOSS_EPS = 1e-4     # |loss| below this counts as zero (e.g. all-zero-advantage steps)
+LOSS_MATCH_TOL = 1e-3   # relative tolerance while rollouts are identical
 
 
 def read_jsonl(path: str) -> list[dict]:
@@ -34,6 +40,26 @@ def _mean(xs):
     return sum(xs) / len(xs) if xs else float("nan")
 
 
+def divergence_step(ref_metrics, ref_samples, new_metrics, new_samples) -> int:
+    """First step whose rollouts differ (reward or logged response); len(...) if none do."""
+    n = min(len(ref_metrics), len(new_metrics))
+    for i in range(n):
+        if abs(ref_metrics[i]["reward"] - new_metrics[i]["reward"]) > 1e-9:
+            return i
+        if i < len(ref_samples) and i < len(new_samples) and \
+                ref_samples[i].get("response") != new_samples[i].get("response"):
+            return i
+    return n
+
+
+def loose_loss_ok(a: float, b: float) -> bool:
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
+    if abs(a) < LOSS_EPS or abs(b) < LOSS_EPS:
+        return not (max(abs(a), abs(b)) > 10 * LOSS_EPS and min(abs(a), abs(b)) < LOSS_EPS)
+    return (a > 0) == (b > 0) and max(abs(a), abs(b)) / min(abs(a), abs(b)) <= LOSS_RATIO
+
+
 def compare(ref_metrics, ref_samples, new_metrics, new_samples) -> list[tuple[str, bool, str]]:
     checks = []
     n = min(len(ref_metrics), len(new_metrics))
@@ -45,20 +71,21 @@ def compare(ref_metrics, ref_samples, new_metrics, new_samples) -> list[tuple[st
     checks.append(("same data order (gold answer per step)", golds_ref == golds_new,
                    f"ref {golds_ref} vs new {golds_new}"))
 
-    bad = []
-    for i in range(n):
-        a, b = ref_metrics[i]["loss"], new_metrics[i]["loss"]
-        if not (math.isfinite(a) and math.isfinite(b)):
-            bad.append(f"step {i}: non-finite")
-            continue
-        if abs(a) < LOSS_EPS or abs(b) < LOSS_EPS:
-            if max(abs(a), abs(b)) > 10 * LOSS_EPS and min(abs(a), abs(b)) < LOSS_EPS:
-                bad.append(f"step {i}: {a:+.4f} vs {b:+.4f} (one is zero)")
-            continue
-        if (a > 0) != (b > 0) or max(abs(a), abs(b)) / min(abs(a), abs(b)) > LOSS_RATIO:
-            bad.append(f"step {i}: {a:+.4f} vs {b:+.4f}")
-    checks.append((f"losses agree in sign and magnitude (within {LOSS_RATIO:.0f}x)", not bad,
-                   "; ".join(bad) or "all steps"))
+    d = divergence_step(ref_metrics[:n], ref_samples[:n], new_metrics[:n], new_samples[:n])
+    if d > 0:
+        bad = []
+        for i in range(d):
+            a, b = ref_metrics[i]["loss"], new_metrics[i]["loss"]
+            if not (math.isfinite(a) and math.isfinite(b)) or abs(a - b) > LOSS_MATCH_TOL * max(1.0, abs(a)):
+                bad.append(f"step {i}: {a:+.4f} vs {b:+.4f}")
+        where = f"steps 0-{d - 1}" + (f"; rollouts diverge at step {d}, later losses not compared" if d < n else "")
+        checks.append(("losses match while rollouts are identical", not bad, "; ".join(bad) or where))
+    else:
+        bad = [f"step {i}: {a:+.4f} vs {b:+.4f}" for i, a, b in
+               ((i, ref_metrics[i]["loss"], new_metrics[i]["loss"]) for i in range(n))
+               if not loose_loss_ok(a, b)]
+        checks.append((f"losses agree in sign and magnitude (within {LOSS_RATIO:.0f}x; rollouts differ "
+                       f"from step 0)", not bad, "; ".join(bad) or "all steps"))
 
     rm, nm = ref_metrics[1:n] or ref_metrics[:n], new_metrics[1:n] or new_metrics[:n]
     for k in TIME_PHASES:
