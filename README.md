@@ -64,6 +64,18 @@ sbatch scripts/slurm/prep_cpu.sbatch --split train_5M --sources gsm8k_level
 Arguments after the script name go to `train.train`. The scripts also save `job_env.txt`
 (GPUs, `nvidia-smi topo -m`, torch build) and `gpu_util.csv` (1 s samples) in the run directory.
 
+## Evaluation (GSM8K test, greedy)
+
+```bash
+sbatch scripts/slurm/eval_1gpu.sbatch --checkpoint Qwen/Qwen2.5-0.5B-Instruct       # untrained baseline
+sbatch scripts/slurm/eval_1gpu.sbatch --checkpoint runs/<run>/ckpt_final            # after training (run.save_final=true)
+$ENV/bin/python -m eval.check_accuracy runs/<run>                                   # grading vs difficulty, CPU only
+```
+
+`eval.json` holds accuracy (shared training grader), exact-match accuracy (strict string match, for
+comparison with other GRPO write-ups), format rate, truncation rate, settings and timing (model load, generation
+tok/s, time per batch); `eval_items.jsonl` holds every response. Add `--limit 64` for a quick check.
+
 ## Analysis
 
 ```bash

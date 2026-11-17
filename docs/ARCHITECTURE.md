@@ -287,6 +287,8 @@ train/distributed.py  setup/teardown, seeds, wrap_ddp, comm hooks, reduce_metric
 train/config.py       YAML → dataclasses, --set overrides
 data/                 dataset + prompt template, samplers, prepare (CPU pipeline)
 eval/grader.py        shared grading function (rewards and evaluation)
+eval/evaluate.py      greedy GSM8K evaluation of a checkpoint or the base model
+eval/check_accuracy.py  grading-vs-difficulty diagnosis of a run
 profiling/            timers, resources (psutil), profiler, memory snapshot, logger
 analysis/             compare_runs, parity, overhead (plots planned)
 scripts/slurm/        common.sh, train_{1,2,4}gpu, parity, overhead, prep_cpu
