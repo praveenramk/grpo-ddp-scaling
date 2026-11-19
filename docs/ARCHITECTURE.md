@@ -78,6 +78,11 @@ loss  = − mean_responses( sum_t[(obj − β·KL) · valid] / max(1, sum_t vali
 
 In PPO epoch 0, `lp_new == lp_old` and `ratio == 1`, so the first update is a plain policy-gradient step. Epochs 1–3 are clipped against the rollout policy.
 
+**Without KL (β = 0, the strong-scaling study in `baseline_g12.yaml`):**
+- The KL term is skipped entirely, not multiplied by zero. Once the policy drifts, `exp(lp_ref − lp_new)` can overflow, and `0 × inf` would be NaN.
+- No reference model is loaded, the `ref_logprobs` phase is skipped, and `config.json` records `use_reference: false`.
+- Drift is monitored with `approx_kl_old` (per-update KL to the rollout policy), entropy and clip fraction. Entropy comes from the same per-chunk log-softmax as the old-policy log-probs (no second vocabulary-wide softmax) and is skipped at `profiling.level=minimal`, so the overhead check also measures its cost.
+
 ### 2.5 Optimizer, precision, schedule
 
 | Item | Setting | Code |
@@ -216,6 +221,32 @@ The code path is identical to 2 GPUs; only `nproc_per_node` changes.
 
 Because every rank averages its own per-response losses and DDP averages gradients across ranks, the global loss is the mean over all `B·N·K` responses. The same global batch gives the same objective on any N.
 
+### 4.1 Main protocol (Nov 19): strong scaling at 12 prompts × 4 rollouts
+
+| | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
+|---|---|---|---|---|
+| `grpo.batch_size` (prompts per GPU, derived) | 12 | 6 | 4 | 3 |
+| Sequences per GPU per step | 48 | 24 | 16 | 12 |
+| Global batch | 48 responses | 48 responses | 48 responses | 48 responses |
+| Optimizer steps, LR schedule | same | same | same | same |
+
+Config: `configs/experiments/baseline_g12.yaml`, the same command on every GPU count. It sets
+`grpo.global_batch_size: 12`; `train.py` derives `grpo.batch_size = 12 / N` (`train.config.per_gpu_batch`)
+and stops with an error if N does not divide 12, so a launch can never silently change the global batch.
+`config.json` records the derived per-GPU value. (12 replaced 8 on Nov 19: 8 does not split over 3 GPUs.)
+
+**Micro-batching (`parallel.micro_batch_seqs`, S1)** makes the 1-GPU case fit. It processes the 48 sequences in slices of m (4 by default) in the logprob passes and in every PPO epoch:
+- Each micro-batch's loss is `−Σ per_response / N_rank`, so the slices add up to the full-batch loss.
+- Gradients accumulate, and the optimizer still steps **once per PPO epoch**.
+- Under DDP, all but the last micro-batch run inside `no_sync()`, so there is still one gradient all-reduce per epoch.
+- `tests/test_microbatch.py` checks that the accumulated update equals the full-batch update.
+
+**The parity rule.** More GPUs process the same global batch faster; they do not change what is learned.
+- Held-out accuracy versus *step* must overlap across GPU counts within noise.
+- Only accuracy versus *wall-clock time* moves left.
+- `python -m analysis.curves <runs>` flags any run whose final accuracy is outside the 1-GPU 95% interval, **in either direction**. A higher multi-GPU accuracy means the setup is wrong, not that parallelism helped.
+- Only matched, finished runs get a verdict: a different global batch, step count, LR schedule, K or KL coefficient, a missing `summary.json`, or a last eval before `max_steps` is reported as "not comparable".
+
 ---
 
 ## 5. Per-GPU memory (fp16 mode, 1 prompt × 4 rollouts)
@@ -224,14 +255,14 @@ Because every rank averages its own per-response losses and DDP averages gradien
 |---|---|---|
 | Policy weights, fp32 | ~2.0 GB | whole run |
 | AdamW moments (2 × fp32) | ~4.0 GB | whole run |
-| Reference weights, fp16 | ~1.0 GB | whole run |
+| Reference weights, fp16 | ~1.0 GB | whole run (not loaded when `kl_coef: 0`) |
 | DDP gradient buckets (DDP only) | ~2.0 GB | whole run |
 | **Resident before any work** | **8.9 GB** | measured, 2 GPUs |
 | KV cache during generation | ~12 KB/token (small) | rollout |
 | Logits `(B·K) × T × 152k`, fp16 + fp32 copy + backward buffers | **~1.75 GB per sequence** | logprob and update phases |
 | Peak | 16.0 GB (1 GPU), 18.0 GB (2 GPUs) of 32 GB | update phase |
 
-Logits are the memory wall: 4 prompts × 4 rollouts (16 sequences) ran out of memory on one GPU. P3 *(planned)* computes log-probs in chunks of `memory.chunk_tokens` positions so the full logits tensor never exists, which is what allows larger per-GPU batches (P2).
+Logits are the memory wall: 4 prompts × 4 rollouts (16 sequences) ran out of memory on one GPU. Micro-batching (`parallel.micro_batch_seqs`, §4.1) bounds how many sequences' logits exist at once. Dropping the reference model (`kl_coef: 0`) frees about 1 GB more. P3 *(planned)* computes log-probs in chunks of `memory.chunk_tokens` positions so the full logits tensor never exists, which is what allows larger per-GPU batches (P2).
 
 ---
 
@@ -247,7 +278,7 @@ Logits are the memory wall: 4 prompts × 4 rollouts (16 sequences) ran out of me
 Nothing else crosses GPUs: no weights during generation, no rollouts, no advantages.
 
 **Metric reduction rules** (`train/distributed.py::reduce_metrics`):
-- **sum:** token counts (`rollout_tokens`, `train_tokens`).
+- **sum:** token counts (`rollout_tokens`, `train_tokens`) and the raw policy-stat sums `pol_*` (clipped tokens, ratio, approx KL, KL to reference, entropy, per-response pg/KL, token and response counts; `train.loss.stats_to_local`). After the reduction, `train.loss.finalize_stats` divides them by the **global** token/response counts, so `clip_frac`, `ratio_mean`, `approx_kl_old`, `kl_ref`, `entropy`, `pg_loss` and `kl_loss` are token-weighted exactly as on one GPU (a mean of per-rank ratios would not be when response lengths differ).
 - **max:** times (`t_*`), memory (`mem_*`) and `*_max`, because the slowest rank sets the pace.
 - **mean:** everything else (reward, loss, format, …).
 - `rollout_imbalance` = `max/mean` of `t_rollout`.
@@ -262,7 +293,9 @@ Nothing else crosses GPUs: no weights during generation, no rollouts, no advanta
 | File | Content |
 |---|---|
 | `config.json` | Fully resolved config, plus environment (GPU, world size, host, Slurm job and partition, torch/CUDA/NCCL/transformers versions, attention implementation, data source, problem count) |
-| `metrics.jsonl` | One reduced line per step: quality, loss, grad norm, skips, scale, LR, lengths, truncation, padding efficiency, tokens, tok/s, `t_*`, `mem_*`, `rollout_imbalance` |
+| `metrics.jsonl` | One reduced line per step: reward (mean, spread within groups, min/max), format, correctness, zero-advantage fraction, advantage std / mean absolute / positive fraction, entropy, KL to reference, approx KL to the rollout policy, clip fraction, ratio mean/max, loss (and its policy/KL split), grad norm, skips, scale, LR, prompt and response lengths, truncation, padding efficiency, tokens, tok/s, prompts seen, train/wall elapsed time, `t_*`, `mem_*`, `rollout_imbalance` |
+| `eval_curve.jsonl` | Held-out GSM8K accuracy during training (`eval.every > 0`): step, prompts seen, training time, accuracy with 95% interval, exact match, format, truncation, eval time; last line = full test set if `eval.final_full` |
+| `tb/` | TensorBoard scalars of all of the above, grouped (reward, advantage, policy, lengths, throughput, time, memory, system, eval) |
 | `samples.jsonl` | One response per step with gold, prediction, format and correctness |
 | `summary.json` | Averages excluding warm-up steps, phase fractions, prep/reward breakdown, peak memory by phase, **async ceiling**, **time accounting** (data, step, log, checkpoint shares and the unaccounted residual), data-wait fraction, CPU utilization and host memory, first-5 vs last-5 quality, smoke-test inputs |
 | `startup_rank{r}.json` | Per rank: process group, tokenizer, policy and reference load, DDP wrap, optimizer and dataset times, and the first step |
@@ -290,6 +323,7 @@ eval/grader.py        shared grading function (rewards and evaluation)
 eval/evaluate.py      greedy GSM8K evaluation of a checkpoint or the base model
 eval/check_accuracy.py  grading-vs-difficulty diagnosis of a run
 profiling/            timers, resources (psutil), profiler, memory snapshot, logger
-analysis/             compare_runs, parity, overhead (plots planned)
+eval/periodic.py      held-out accuracy during training, sharded across ranks
+analysis/             compare_runs, parity, overhead, curves (training curves + accuracy parity check)
 scripts/slurm/        common.sh, train_{1,2,4}gpu, parity, overhead, prep_cpu
 ```

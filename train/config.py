@@ -38,6 +38,7 @@ class DataCfg:
 @dataclass
 class GrpoCfg:
     batch_size: int = 1          # prompts per GPU per step
+    global_batch_size: int = 0   # prompts per step over all GPUs; > 0 sets batch_size = this / world_size
     K: int = 4                   # rollouts per prompt
     max_new_tokens: int = 256
     ppo_epochs: int = 4
@@ -87,6 +88,16 @@ class RunCfg:
     save_every: int = 0
     save_final: bool = False
     summary_skip: int = 2
+    tensorboard: bool = True     # scalars to runs/<run>/tb (rank 0); skipped if tensorboard is missing
+
+
+@dataclass
+class EvalCfg:
+    every: int = 0               # held-out GSM8K eval every N steps during training (0 = off)
+    n_problems: int = 200        # fixed subset: the first N problems of GSM8K test
+    batch_size: int = 32
+    at_start: bool = True        # also before the first step (only when every > 0)
+    final_full: bool = True      # also all 1,319 problems after the last step (only when every > 0)
 
 
 @dataclass
@@ -108,7 +119,19 @@ class Config:
     memory: MemoryCfg = field(default_factory=MemoryCfg)
     parallel: ParallelCfg = field(default_factory=ParallelCfg)
     run: RunCfg = field(default_factory=RunCfg)
+    eval: EvalCfg = field(default_factory=EvalCfg)
     profiling: ProfilingCfg = field(default_factory=ProfilingCfg)
+
+
+def per_gpu_batch(global_batch_size: int, batch_size: int, world_size: int) -> int:
+    """Prompts per GPU per step. global_batch_size = 0 keeps batch_size (already per GPU); otherwise
+    the global batch is split evenly over the GPUs (strong scaling), or a ValueError is raised."""
+    if global_batch_size <= 0:
+        return batch_size
+    if global_batch_size % world_size:
+        raise ValueError(f"grpo.global_batch_size={global_batch_size} does not split evenly over "
+                         f"{world_size} GPUs")
+    return global_batch_size // world_size
 
 
 CHOICES = {

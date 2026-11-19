@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 SUM_KEYS = {"rollout_tokens", "train_tokens"}
+SUM_PREFIXES = ("pol_",)   # raw policy-stat sums (train.loss.stats_to_local), normalized after the reduction
 
 
 @dataclass
@@ -95,9 +96,10 @@ def broadcast_object(obj, st: DistState):
 
 
 def reduce_metrics(m: dict, st: DistState) -> dict:
-    """One cross-rank reduction per step: sum token counts; max for times (t_*), memory (mem_*)
-    and *_max (the slowest rank sets the pace); mean for everything else.
-    Adds rollout_imbalance = max(t_rollout) / mean(t_rollout)."""
+    """One cross-rank reduction per step: sum token counts and pol_* sums; max for times (t_*), memory (mem_*)
+    and *_max (the slowest rank sets the pace); min for *_min; mean for everything else.
+    Adds rollout_imbalance = max(t_rollout) / mean(t_rollout).
+    The min rule rides on the MAX all-reduce (min(x) = -max(-x)), so there are still two collectives."""
     keys = sorted(m)
     if not st.dist_on:
         out = dict(m)
@@ -106,14 +108,18 @@ def reduce_metrics(m: dict, st: DistState) -> dict:
         return out
     # NCCL needs CUDA tensors; gloo (CPU tests) uses CPU tensors
     t = torch.tensor([float(m[k]) for k in keys], dtype=torch.float64, device=st.device)
-    s, mx = t.clone(), t.clone()
+    sign = torch.tensor([-1.0 if k.endswith("_min") else 1.0 for k in keys], dtype=torch.float64,
+                        device=st.device)
+    s, mx = t.clone(), t * sign
     dist.all_reduce(s, op=dist.ReduceOp.SUM)
     dist.all_reduce(mx, op=dist.ReduceOp.MAX)
     s, mx = s.tolist(), mx.tolist()
     out = {}
     for i, k in enumerate(keys):
-        if k in SUM_KEYS:
+        if k in SUM_KEYS or k.startswith(SUM_PREFIXES):
             out[k] = s[i]
+        elif k.endswith("_min"):
+            out[k] = -mx[i]
         elif k.startswith(("t_", "mem_")) or k.endswith("_max"):
             out[k] = mx[i]
         else:

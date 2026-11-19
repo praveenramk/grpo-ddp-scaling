@@ -108,3 +108,27 @@ def test_minimal_records_summarize_without_phase_keys():
     assert s["step_time_s"] == 10.0 and s["data_wait_frac"] == pytest.approx(0.01 / 10.01)
     assert verdicts(s, fp16=True)[2][0] is True                  # memory check skipped, not failed
     assert "roll" not in step_line(dict(recs[0], step=0, scale=1.0), 30)
+
+
+def test_tb_tags():
+    from profiling.logger import tb_tag
+    assert tb_tag("reward_std_in_group") == "reward/reward_std_in_group"
+    assert tb_tag("adv_pos_frac") == "advantage/adv_pos_frac"
+    assert tb_tag("entropy") == "policy/entropy" and tb_tag("clip_frac") == "policy/clip_frac"
+    assert tb_tag("prompt_len_mean") == "lengths/prompt_len_mean"
+    assert tb_tag("t_rollout") == "time/t_rollout" and tb_tag("train_elapsed_s") == "time/train_elapsed_s"
+    assert tb_tag("mem_update") == "memory/mem_update" and tb_tag("cpu_util_main") == "system/cpu_util_main"
+
+
+def test_run_logger_tensorboard_and_eval_curve(tmp_path):
+    pytest.importorskip("tensorboard")
+    log = RunLogger(str(tmp_path / "run"), master=True, tensorboard=True)
+    log.log_metrics(dict(rec(0), entropy=1.5, flag=True, name="x"))
+    log.log_eval({"step": 0, "prompts_seen": 0, "train_elapsed_s": 0.0, "t_eval": 3.0, "full": False,
+                  "accuracy": 0.15, "exact_match": 0.13, "format": 0.5, "truncated": 0.1, "n": 200,
+                  "accuracy_ci95": [0.1, 0.2]})
+    log.close()
+    run = tmp_path / "run"
+    assert any((run / "tb").iterdir())
+    curve = [json.loads(line) for line in (run / "eval_curve.jsonl").read_text().splitlines()]
+    assert curve[0]["accuracy"] == 0.15 and log.evals[0]["n"] == 200

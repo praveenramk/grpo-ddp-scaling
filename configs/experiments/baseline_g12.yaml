@@ -1,0 +1,26 @@
+# Single-GPU baseline for the strong-scaling study (Nov 19 plan).
+#   Global batch: 12 prompts x 4 rollouts = 48 responses per optimizer step, on EVERY GPU count.
+#   12 splits evenly over 1, 2, 3 and 4 GPUs (12 / 6 / 4 / 3 prompts per GPU); train.py derives the
+#   per-GPU batch and stops if the world size does not divide it, so the command is the same everywhere:
+#   1 GPU:  python -m train.train --config configs/experiments/baseline_g12.yaml
+#   N GPUs: torchrun --nproc_per_node=N -m train.train --config configs/experiments/baseline_g12.yaml
+#           (same global batch, same steps, same schedule)
+# Rule: accuracy must match the 1-GPU baseline within noise; only wall-clock time may improve.
+grpo:
+  global_batch_size: 12  # prompts per step over all GPUs; batch_size (per GPU) = 12 / N
+  kl_coef: 0.0           # no KL penalty and no reference model (approved Nov 19; as in DAPO / Open-Reasoner-Zero).
+                         # The k3 KL term caused the early loss blow-ups; dropping it also saves ~1 GB and one
+                         # forward pass per step. Same setting on every GPU count. base.yaml keeps 0.005 (parity).
+parallel:
+  micro_batch_seqs: 4    # 48 sequences on 1 GPU in 12 micro-batches of 4 (gradient accumulation; ~today's peak memory)
+run:
+  max_steps: 1000        # placeholder (1500 at 8 prompts, scaled for 1.5x the work per step): set from the
+                         # calibration runs to fill ~7.5 h on the gpu partition
+  save_every: 500        # HF checkpoints ckpt_step500, ckpt_step1000, ...
+  save_final: true       # ckpt_final, for eval.evaluate
+eval:
+  every: 50              # 200 GSM8K test problems, greedy, every 50 steps
+  n_problems: 200
+  batch_size: 32
+  at_start: true
+  final_full: true       # plus all 1,319 problems at the end

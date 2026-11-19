@@ -10,6 +10,7 @@ data:
   pin_memory: true       # pin tokenized prompts before the host-to-GPU copy
 grpo:
   batch_size: 1          # prompts per GPU per step
+  global_batch_size: 0   # > 0: prompts per step over all GPUs (sets batch_size = this / world_size)
   K: 4                   # rollouts per prompt
   max_new_tokens: 256
   ppo_epochs: 4
@@ -33,7 +34,7 @@ parallel:
   force_ddp: false       # wrap in DDP even on 1 GPU (to measure DDP overhead)
   bucket_cap_mb: 25      # DDP default
   comm_hook: none        # none | fp16
-  micro_batch_seqs: 0    # 0 = no micro-batching (stretch)
+  micro_batch_seqs: 0    # sequences per micro-batch (gradient accumulation); 0 = all at once
   length_aware: false    # stretch
   reuse_epoch0_logprobs: false   # optional quick win
 run:
@@ -44,6 +45,13 @@ run:
   save_every: 0
   save_final: false
   summary_skip: 2        # warm-up steps excluded from averages
+  tensorboard: true      # scalars to runs/<run>/tb (rank 0)
+eval:                    # held-out accuracy during training (greedy, GSM8K test, same grader)
+  every: 0               # every N steps; 0 = off (timing runs)
+  n_problems: 200        # fixed subset: first N test problems
+  batch_size: 32
+  at_start: true         # also before step 1
+  final_full: true       # all 1,319 problems after the last step
 profiling:
   level: standard        # minimal (step time only) | standard (timing runs) | full (+ torch profiler)
   wait: 2                # torch.profiler schedule, used at level full

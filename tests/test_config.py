@@ -5,7 +5,7 @@ import os
 import pytest
 
 from train.config import (BASE_CONFIG, REPO_ROOT, Config, add_config_args, config_from_args,
-                          from_dict, load_config, to_dict)
+                          from_dict, load_config, per_gpu_batch, to_dict)
 
 CFG_DIR = os.path.join(REPO_ROOT, "configs")
 
@@ -23,7 +23,8 @@ def test_base_yaml_sets_every_field():
         assert set(y[sec.name]) == {f.name for f in dataclasses.fields(section)}, sec.name
 
 
-@pytest.mark.parametrize("name", ["single_gpu.yaml", "ddp_2gpu.yaml", "ddp_4gpu.yaml"])
+@pytest.mark.parametrize("name", ["single_gpu.yaml", "ddp_2gpu.yaml", "ddp_4gpu.yaml",
+                                  "experiments/baseline_g12.yaml"])
 def test_shipped_configs_load(name):
     load_config([os.path.join(CFG_DIR, name)])
 
@@ -72,3 +73,18 @@ def test_cli_parsing():
     cfg = config_from_args(["--config", os.path.join(CFG_DIR, "ddp_2gpu.yaml"),
                             "--set", "grpo.K=4", "--set", "run.max_steps=30"])
     assert cfg.grpo.K == 4 and cfg.run.max_steps == 30
+
+
+def test_per_gpu_batch_splits_global_batch():
+    assert [per_gpu_batch(12, 1, n) for n in (1, 2, 3, 4)] == [12, 6, 4, 3]
+    assert per_gpu_batch(0, 5, 4) == 5                      # 0 = off: batch_size is already per GPU
+    with pytest.raises(ValueError):
+        per_gpu_batch(12, 1, 5)
+    with pytest.raises(ValueError):
+        per_gpu_batch(8, 1, 3)                              # the old 8-prompt batch cannot split over 3 GPUs
+
+
+def test_baseline_g12_sets_global_batch():
+    cfg = load_config([os.path.join(CFG_DIR, "experiments", "baseline_g12.yaml")])
+    assert cfg.grpo.global_batch_size == 12 and cfg.grpo.kl_coef == 0.0
+    assert to_dict(load_config())["grpo"]["global_batch_size"] == 0   # base keeps per-GPU batches

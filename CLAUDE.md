@@ -7,6 +7,7 @@ GRPO post-training of Qwen2.5-0.5B-Instruct, scaled from 1 to 4 V100 GPUs with p
 ## Source of truth
 
 - `reference/grpo_train_v100.py` is the working single-file implementation. Port its behavior into the modules described in the plan; do not change the GRPO algorithm or its defaults.
+- Approved exception (Nov 19): the strong-scaling study (`configs/experiments/baseline_g12.yaml`) uses `kl_coef: 0` with no reference model loaded, identically on every GPU count. `configs/base.yaml` keeps the reference algorithm (`kl_coef: 0.005`), which the parity check uses.
 - Other files in `reference/` (benchmarks, dataset checks, Slurm scripts) are working tools to port or reuse.
 
 ## Hard rules

@@ -5,12 +5,17 @@ import json
 import os
 import sys
 
+def _f(x) -> float:
+    """NaN or missing (e.g. no ref_logprobs phase when kl_coef = 0) counts as 0."""
+    return x if isinstance(x, (int, float)) and x == x else 0.0
+
+
 ROWS = [
     ("step time (s)", lambda s: f"{s['step_time_s']:.1f}"),
     ("rollout tok/s", lambda s: f"{s['rollout_tok_per_s']:.0f}"),
     ("train tok/s", lambda s: f"{s['train_tok_per_s']:.0f}"),
     ("% rollout", lambda s: f"{100 * s['phase_frac']['rollout']:.0f}"),
-    ("% old+ref logprobs", lambda s: f"{100 * (s['phase_frac']['old_logprobs'] + s['phase_frac']['ref_logprobs']):.0f}"),
+    ("% old+ref logprobs", lambda s: f"{100 * (_f(s['phase_frac'].get('old_logprobs')) + _f(s['phase_frac'].get('ref_logprobs'))):.0f}"),
     ("% update", lambda s: f"{100 * s['phase_frac']['update']:.0f}"),
     ("rollout imbalance", lambda s: f"{s.get('rollout_imbalance', float('nan')):.2f}"),
     ("async ceiling (x)", lambda s: f"{s.get('async_ceiling', float('nan')):.2f}"),

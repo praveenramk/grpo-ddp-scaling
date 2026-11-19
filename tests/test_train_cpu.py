@@ -12,11 +12,21 @@ import train.train as train_mod
 from profiling.resources import psutil as _psutil
 
 HAVE_PSUTIL = _psutil is not None
+try:
+    import tensorboard  # noqa: F401
+    HAVE_TB = True
+except ImportError:
+    HAVE_TB = False
 from tests.test_step_cpu import StubTokenizer, tiny_model
 
 
 class ChatStubTokenizer(StubTokenizer):
     eos_token = "<eos>"
+
+    def __call__(self, prompts, return_tensors="pt", padding=True):
+        single = isinstance(prompts, str)            # eval tokenizes single prompts to sort by length
+        out = super().__call__([prompts] if single else prompts)
+        return {k: v[0].tolist() for k, v in out.items()} if single else out
 
     def apply_chat_template(self, chat, tokenize=False, add_generation_prompt=True):
         return chat[-1]["content"]
@@ -77,7 +87,7 @@ def test_standard_level_accounting_and_breakdown(tmp_path, monkeypatch):
     assert m["t_decode"] + m["t_grade"] + m["t_advantages"] <= m["t_reward"] + 1e-6
     assert "t_log_prev" not in metrics[0] and all("t_iter_prev" in r for r in metrics[1:])
     acc = summary["time_accounting"]
-    assert set(acc["shares"]) == {"data", "step", "log", "ckpt"}
+    assert set(acc["shares"]) == {"data", "step", "log", "ckpt", "eval"}
     assert acc["iteration_s"] >= acc["parts_s"]["step"] > 0
     assert math.isfinite(acc["residual_frac"]) and acc["residual_frac"] < 0.5   # loose: CPU timings are tiny
     startup = json.loads((run / "startup_rank0.json").read_text())
@@ -88,6 +98,8 @@ def test_standard_level_accounting_and_breakdown(tmp_path, monkeypatch):
 def test_minimal_level_has_no_phase_times(tmp_path, monkeypatch):
     _, metrics, summary = run_main(tmp_path, monkeypatch, "profiling.level=minimal", name="min")
     assert all("t_rollout" not in m and "mem_peak" not in m and "cpu_util_main" not in m for m in metrics)
+    assert all("entropy" not in m and "clip_frac" in m for m in metrics)   # entropy skipped at minimal
+    assert not any(k.startswith("pol_") for m in metrics for k in m)       # raw sums are not logged
     assert all("t_step" in m and "t_data" in m and "reward" in m for m in metrics)
     assert math.isnan(summary["async_ceiling"]) and math.isnan(summary["peak_mem_gb"])
     assert summary["step_time_s"] > 0
@@ -101,3 +113,58 @@ def test_full_level_writes_profiler_outputs(tmp_path, monkeypatch):
     comm = json.loads((run / "profiler_nccl_rank0.json").read_text())
     assert comm["nccl_time_ms_total"] == 0.0 and comm["profiled_steps"] == 1   # no NCCL on 1 CPU process
     assert any((run / "profiler" / "rank0").iterdir())
+
+
+def test_baseline_setup_micro_batches_eval_and_tensorboard(tmp_path, monkeypatch):
+    import eval.periodic as periodic_mod
+    monkeypatch.setattr(periodic_mod, "load_gsm8k", lambda limit: [(f"test {i}", "1") for i in range(9)])
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "parallel.micro_batch_seqs=3", "eval.every=2",
+                                     "eval.n_problems=5", "eval.batch_size=4", steps=6, name="base")
+    m = metrics[-1]
+    assert m["micro_batches"] == 3                                   # 2 prompts x 4 rollouts in slices of 3
+    for k in ["entropy", "kl_ref", "clip_frac", "approx_kl_old", "adv_std", "reward_std_in_group",
+              "prompt_len_mean", "resp_len_min", "prompts_seen", "train_elapsed_s"]:
+        assert k in m, k
+    assert [r["prompts_seen"] for r in metrics] == [2, 4, 6, 8, 10, 12]
+    curve = [json.loads(line) for line in (run / "eval_curve.jsonl").read_text().splitlines()]
+    assert [(c["step"], c["n"], c["full"]) for c in curve] == [(0, 5, False), (2, 5, False), (4, 5, False),
+                                                                (6, 5, False), (6, 9, True)]
+    # evals after warm-up count as their own accounting part (warm-up steps are excluded from shares)
+    assert summary["eval_start"]["step"] == 0 and summary["eval_final"]["n"] == 9
+    # train_elapsed_s is taken before each eval: never includes that eval's own time
+    assert curve[0]["train_elapsed_s"] == 0.0 and curve[0]["t_eval"] > 0
+    assert curve[3]["train_elapsed_s"] == curve[4]["train_elapsed_s"] == summary["train_time_s"]
+    assert summary["global_batch_prompts"] == 2 and summary["time_accounting"]["parts_s"]["eval"] > 0
+    assert summary["train_time_s"] > 0 and summary["eval_time_s"] > 0
+    if HAVE_TB:
+        assert any((run / "tb").iterdir())
+
+
+def test_no_kl_runs_without_reference_model(tmp_path, monkeypatch):
+    loaded = []
+    monkeypatch.setattr(train_mod, "load_reference", lambda cfg, device: loaded.append(1))
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "grpo.kl_coef=0.0", "parallel.micro_batch_seqs=3",
+                                     steps=3, name="nokl")
+    cfg = json.loads((run / "config.json").read_text())
+    assert loaded == [] and cfg["use_reference"] is False
+    assert all("t_ref_logprobs" not in m and "kl_ref" not in m for m in metrics)
+    assert all(m["kl_loss"] == 0.0 and math.isfinite(m["loss"]) for m in metrics)
+    assert "approx_kl_old" in metrics[-1] and "entropy" in metrics[-1]
+    assert math.isnan(summary["phase_time_s"]["ref_logprobs"])
+    startup = json.loads((run / "startup_rank0.json").read_text())
+    assert "reference_load" not in startup["stages_s"]
+
+
+def test_global_batch_size_sets_per_gpu_batch(tmp_path, monkeypatch):
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "grpo.global_batch_size=4", steps=2, name="g4")
+    cfg = json.loads((run / "config.json").read_text())
+    assert cfg["config"]["grpo"]["batch_size"] == 4 and cfg["config"]["grpo"]["global_batch_size"] == 4
+    assert summary["global_batch_prompts"] == 4 and [m["prompts_seen"] for m in metrics] == [4, 8]
+
+
+def test_start_accuracy_only_from_step_zero(tmp_path, monkeypatch):
+    import eval.periodic as periodic_mod
+    monkeypatch.setattr(periodic_mod, "load_gsm8k", lambda limit: [(f"test {i}", "1") for i in range(6)])
+    _, _, summary = run_main(tmp_path, monkeypatch, "eval.every=2", "eval.n_problems=4", "eval.batch_size=4",
+                             "eval.at_start=false", "eval.final_full=false", steps=2, name="nostart")
+    assert "eval_start" not in summary and summary["eval_final"]["step"] == 2

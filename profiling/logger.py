@@ -1,6 +1,7 @@
-"""Run logs: config.json, metrics.jsonl, samples.jsonl, summary.json, and console lines.
+"""Run logs: config.json, metrics.jsonl, samples.jsonl, eval_curve.jsonl, summary.json, TensorBoard
+scalars (runs/<run>/tb) and console lines.
 
-Only rank 0 writes. `summarize` and `verdicts` are pure (CPU-testable).
+Only rank 0 writes. `summarize`, `verdicts` and `tb_tag` are pure (CPU-testable).
 """
 from __future__ import annotations
 
@@ -14,7 +15,28 @@ import torch
 
 PHASE_NAMES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update", "other"]
 SUB_PHASE_NAMES = ["tokenize", "h2d", "decode", "grade", "advantages"]
-ACCOUNT_PARTS = ["data", "step", "log", "ckpt"]
+ACCOUNT_PARTS = ["data", "step", "log", "ckpt", "eval"]
+
+# TensorBoard groups, matched in order on the metric name
+TB_GROUPS = [
+    ("eval", ("eval_",)),
+    ("reward", ("reward", "format", "correct", "zero_adv_frac")),
+    ("advantage", ("adv_",)),
+    ("policy", ("entropy", "kl_ref", "approx_kl_old", "clip_frac", "ratio_", "loss", "pg_loss", "kl_loss",
+                "grad_norm", "skipped_updates", "lr", "scale")),
+    ("lengths", ("resp_len_", "prompt_len_", "truncated_frac", "pad_efficiency")),
+    ("throughput", ("rollout_tok_per_s", "train_tok_per_s", "rollout_tokens", "train_tokens", "prompts_seen")),
+    ("time", ("t_", "rollout_imbalance", "wall_elapsed_s", "train_elapsed_s")),
+    ("memory", ("mem_", "host_rss_gb_max")),
+    ("system", ("cpu_util_", "n_workers", "micro_batches")),
+]
+
+
+def tb_tag(key: str) -> str:
+    for group, prefixes in TB_GROUPS:
+        if key.startswith(prefixes):
+            return f"{group}/{key}"
+    return f"other/{key}"
 RESIDUAL_TOL = 0.02          # unaccounted share of the iteration time (plan §7)
 PRINT_PHASES = [("roll", "rollout"), ("old", "old_logprobs"), ("ref", "ref_logprobs"),
                 ("rew", "reward"), ("upd", "update")]
@@ -53,12 +75,20 @@ def collect_env(st, cfg, model, tokenizer, data_source: str, n_problems: int, eo
 
 
 class RunLogger:
-    def __init__(self, run_dir: str, master: bool):
+    def __init__(self, run_dir: str, master: bool, tensorboard: bool = False):
         self.run_dir, self.master = run_dir, master
+        self.evals: list[dict] = []
+        self.tb = None
         if master:
             os.makedirs(run_dir, exist_ok=True)
-            for name in ("metrics.jsonl", "samples.jsonl"):
+            for name in ("metrics.jsonl", "samples.jsonl", "eval_curve.jsonl"):
                 open(self.path(name), "w").close()
+            if tensorboard:
+                try:
+                    from torch.utils.tensorboard import SummaryWriter
+                    self.tb = SummaryWriter(log_dir=self.path("tb"))
+                except Exception as e:   # tensorboard not installed: logs still go to the JSON files
+                    print(f"TensorBoard disabled: {e}", flush=True)
 
     def path(self, name: str) -> str:
         return os.path.join(self.run_dir, name)
@@ -76,6 +106,29 @@ class RunLogger:
 
     def log_metrics(self, m: dict) -> None:
         self._append("metrics.jsonl", m)
+        if self.tb is not None:
+            step = int(m["step"]) + 1                      # steps completed
+            for k, v in m.items():
+                if k != "step" and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    self.tb.add_scalar(tb_tag(k), v, step)
+
+    def log_eval(self, e: dict) -> None:
+        """One held-out eval point (eval_curve.jsonl + TensorBoard eval/*)."""
+        if not self.master:
+            return
+        self.evals.append(e)
+        self._append("eval_curve.jsonl", e)
+        if self.tb is not None:
+            step = int(e["step"])
+            for k in ("accuracy", "exact_match", "format", "truncated", "t_eval"):
+                self.tb.add_scalar(f"eval/{k}" + ("_full" if e.get("full") else ""), e[k], step)
+            self.tb.add_scalar("eval/accuracy_vs_train_seconds", e["accuracy"], int(e["train_elapsed_s"]))
+            self.tb.flush()
+
+    def close(self) -> None:
+        if self.tb is not None:
+            self.tb.close()
+            self.tb = None
 
     def log_sample(self, s: dict) -> None:
         self._append("samples.jsonl", s)
@@ -92,9 +145,13 @@ def step_line(m: dict, max_steps: int) -> str:
             f"gnorm {m['grad_norm']:.3f} scale {m['scale']:.0f} skip {int(m['skipped_updates'])} | "
             f"{m['t_step']:.1f}s")
     tail = f" | len {m['resp_len_mean']:.0f} trunc {m['truncated_frac']:.2f}"
+    if "clip_frac" in m:
+        kl = f"kl {m['kl_ref']:.4f}" if "kl_ref" in m else f"kl_old {m['approx_kl_old']:.4f}"   # no reference at kl_coef 0
+        ent = f"ent {m['entropy']:.2f} " if "entropy" in m else ""      # not computed at level=minimal
+        tail += f" | {ent}{kl} clip {m['clip_frac']:.2f}"
     if "t_rollout" not in m:   # profiling.level=minimal: no phase times
         return head + tail
-    frac = {short: 100 * m[f"t_{k}"] / m["t_step"] for short, k in PRINT_PHASES}
+    frac = {short: 100 * m[f"t_{k}"] / m["t_step"] for short, k in PRINT_PHASES if f"t_{k}" in m}
     return (head + " (" + " ".join(f"{s} {v:.0f}%" for s, v in frac.items()) + ") | "
             f"{m['rollout_tok_per_s']:.0f} roll tok/s" + tail + f" | peak {m['mem_peak']:.1f} GB")
 
@@ -115,7 +172,9 @@ def async_ceiling(t_step: float, t_rollout: float) -> float:
 def time_accounting(accounting: list[dict]) -> dict:
     """Mean seconds per iteration of each part, their shares, and the unaccounted residual."""
     iter_s = _mean(accounting, "t_iter")
-    parts = {p: _mean(accounting, f"t_{p}") for p in ACCOUNT_PARTS}
+    # a part missing from every record (e.g. t_eval in runs without held-out eval) counts as 0
+    parts = {p: (_mean(accounting, f"t_{p}") if any(f"t_{p}" in a for a in accounting) else 0.0)
+             for p in ACCOUNT_PARTS}
     residual = iter_s - sum(parts.values())
     shares = {p: v / iter_s for p, v in parts.items()} if iter_s > 0 else {}
     return {"iteration_s": iter_s, "parts_s": parts, "shares": shares, "residual_s": residual,
@@ -198,9 +257,10 @@ def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
                  f"async ceiling {s['async_ceiling']:.2f}x")
     print(line)
     if phases_timed:
-        print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in PHASE_NAMES))
+        timed_phases = [p for p in PHASE_NAMES if math.isfinite(s["phase_frac"][p])]   # ref_logprobs absent at kl_coef 0
+        print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in timed_phases))
         print("peak memory by phase (GB): " +
-              ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items()))
+              ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items() if p in timed_phases))
     acc = s.get("time_accounting")
     if acc:
         line = (f"per iteration {acc['iteration_s']:.2f}s: " +
@@ -213,6 +273,15 @@ def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
     print(f"reward {s['reward_first5']:.2f} -> {s['reward_last5']:.2f} | "
           f"format {s['format_first5']:.2f} -> {s['format_last5']:.2f} | "
           f"accuracy {s['correct_first5']:.2f} -> {s['correct_last5']:.2f}")
+    if "train_time_s" in s:
+        print(f"training time {s['train_time_s'] / 60:.1f} min ({s['prompts_seen']} prompts, "
+              f"{s['global_batch_prompts']} per step) | held-out eval time {s['eval_time_s'] / 60:.1f} min")
+    for key, label in (("eval_start", "held-out accuracy at start"), ("eval_final", "held-out accuracy at end")):
+        e = s.get(key)
+        if e:
+            lo, hi = e["accuracy_ci95"]
+            print(f"{label}: {100 * e['accuracy']:.1f}% [95% CI {100 * lo:.1f}-{100 * hi:.1f}] on {e['n']} "
+                  f"problems (exact match {100 * e['exact_match']:.1f}%, format {100 * e['format']:.1f}%)")
     print("\n------------- smoke test -------------")
     for ok, text in verdicts(s, fp16):
         print(f"[{'PASS' if ok else 'CHECK'}] {text}")

@@ -10,7 +10,9 @@ from train.distributed import DistState, reduce_metrics, setup, teardown
 def fake_metrics(rank):
     return {"t_rollout": [2.0, 4.0][rank], "t_update": [3.0, 1.0][rank], "mem_peak": [10.0, 12.0][rank],
             "resp_len_max": [100.0, 50.0][rank], "rollout_tokens": [100.0, 300.0][rank],
-            "train_tokens": [10.0, 20.0][rank], "reward": [1.0, 2.0][rank], "loss": [0.5, -0.5][rank]}
+            "train_tokens": [10.0, 20.0][rank], "reward": [1.0, 2.0][rank], "loss": [0.5, -0.5][rank],
+            "resp_len_min": [12.0, 7.0][rank], "reward_min": [-1.0, 0.5][rank],
+            "pol_tokens": [10.0, 30.0][rank], "pol_clipped": [1.0, 9.0][rank]}
 
 
 def test_single_process_is_identity():
@@ -38,3 +40,5 @@ def test_two_rank_rules(tmp_path):
     assert a["resp_len_max"] == 100.0                                           # *_max -> max
     assert a["reward"] == 1.5 and a["loss"] == 0.0                              # mean
     assert a["rollout_imbalance"] == pytest.approx(4.0 / 3.0)                   # max / mean
+    assert a["resp_len_min"] == 7.0 and a["reward_min"] == -1.0                 # *_min -> min
+    assert a["pol_tokens"] == 40.0 and a["pol_clipped"] == 10.0                 # pol_* sums -> sum

@@ -26,15 +26,17 @@ from torch.utils.data import DataLoader
 
 from data.dataset import ProblemDataset, make_collate
 from data.samplers import infinite_batches, make_sampler
+from eval.periodic import PeriodicEval
 from profiling.logger import (RunLogger, collect_env, default_run_name, print_summary, step_line,
                               summarize)
 from profiling.memory import MemorySnapshot
 from profiling.profiler import make_profiler, write_profiler_outputs
 from profiling.resources import ResourceSampler
 from profiling.timers import sync
-from train.config import add_config_args, load_config, to_dict
+from train.config import add_config_args, load_config, per_gpu_batch, to_dict
 from train.distributed import (broadcast_object, reduce_metrics, seed_everything, setup, teardown,
                                wrap_ddp)
+from train.loss import finalize_stats, uses_kl
 from train.precision import autocast_ctx, make_scaler, policy_dtype, ref_dtype, use_fp16
 from train.rollout import build_eos_ids
 from train.step import StepContext, build_optimizer, check_unimplemented, grpo_step
@@ -97,6 +99,8 @@ def main(argv=None):
     startup.t0 = t_launch
     startup.mark("process_group")
     seed_everything(cfg.run.seed + st.rank)
+    # strong scaling: a fixed global batch split over the GPUs (config.json records the per-GPU value)
+    cfg.grpo.batch_size = per_gpu_batch(cfg.grpo.global_batch_size, cfg.grpo.batch_size, st.world_size)
     fp16 = use_fp16(cfg)
     if fp16 and st.device.type != "cuda":
         raise RuntimeError("precision.mode=fp16 needs a GPU; use --set precision.mode=fp32 on CPU")
@@ -106,8 +110,11 @@ def main(argv=None):
     startup.mark("tokenizer")
     policy = load_policy(cfg, st.device)
     startup.mark("policy_load")
-    ref_model = load_reference(cfg, st.device)
-    startup.mark("reference_load")
+    # no KL term (kl_coef = 0): no reference model at all, which saves its memory and its forward pass
+    ref_model = None
+    if uses_kl(cfg.grpo.kl_coef):
+        ref_model = load_reference(cfg, st.device)
+        startup.mark("reference_load")
     eos_ids = build_eos_ids(policy.generation_config.eos_token_id, tokenizer.eos_token_id)
     eos_tensor = torch.tensor(eos_ids, device=st.device)
     policy_core = policy
@@ -133,8 +140,9 @@ def main(argv=None):
     run_name = broadcast_object(default_run_name(cfg, st.world_size), st)
     run_dir = os.path.join(cfg.run.out_dir, run_name)
     os.makedirs(run_dir, exist_ok=True)
-    log = RunLogger(run_dir, st.master)
+    log = RunLogger(run_dir, st.master, tensorboard=cfg.run.tensorboard)
     env = collect_env(st, cfg, policy_core, tokenizer, dataset.source, len(dataset), eos_ids)
+    env["use_reference"] = ref_model is not None
     log.write_config(run_name, to_dict(cfg), env)
     if st.master:
         g = cfg.grpo
@@ -148,6 +156,8 @@ def main(argv=None):
     ctx = StepContext(cfg=cfg, st=st, policy=policy, policy_core=policy_core, ref_model=ref_model,
                       tokenizer=tokenizer, optimizer=optimizer, scaler=scaler, eos_ids=eos_ids,
                       eos_tensor=eos_tensor, autocast=autocast_ctx(cfg), fp16=fp16)
+    periodic = PeriodicEval(cfg, st, tokenizer, autocast_ctx(cfg))
+    startup.mark("eval_setup")
     resources = ResourceSampler() if cfg.profiling.level != "minimal" else None
     prof = make_profiler(cfg, run_dir, st.rank, st.device)
     snapshot = MemorySnapshot(cfg, run_dir, st.rank, st.device)
@@ -156,7 +166,28 @@ def main(argv=None):
     # ---- training loop ----
     records, accounting = [], []
     prev = None                       # (t_log, t_ckpt, t_iter) of the previous iteration
+    prompts_per_step = cfg.grpo.batch_size * st.world_size
+    eval_total = 0.0                  # seconds spent in held-out evals so far (excluded from train time)
+
+    def held_out_eval(step_done: int, train_elapsed_s: float, full: bool = False) -> float:
+        """train_elapsed_s is taken by the caller BEFORE this eval, so it never includes eval time."""
+        result, t_eval = periodic.run(policy_core, full=full)
+        ctx.policy.train()
+        rec = {"step": step_done, "prompts_seen": step_done * prompts_per_step,
+               "train_elapsed_s": train_elapsed_s, "t_eval": t_eval, "full": full, **result}
+        log.log_eval(rec)
+        if st.master:
+            lo, hi = result["accuracy_ci95"]
+            print(f"eval after step {step_done:4d} | {result['n']} problems | accuracy "
+                  f"{100 * result['accuracy']:.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] | exact "
+                  f"{100 * result['exact_match']:.1f}% | format {100 * result['format']:.1f}% | "
+                  f"{t_eval:.0f}s", flush=True)
+        return t_eval
+
     data_iter = infinite_batches(loader, sampler)
+    t_loop0 = time.perf_counter()
+    if periodic.enabled and cfg.eval.at_start:
+        eval_total += held_out_eval(0, 0.0)
     snapshot.start()
     if prof is not None:
         prof.start()
@@ -173,6 +204,7 @@ def main(argv=None):
 
         t_log0 = time.perf_counter()
         m = reduce_metrics(local, st)
+        m.update(finalize_stats(m, cfg.grpo.kl_coef))   # token-weighted ratios from the summed pol_* parts
         if "t_rollout" in m:
             m["rollout_tok_per_s"] = m["rollout_tokens"] / max(m["t_rollout"], 1e-9)
         if "t_update" in m:
@@ -180,6 +212,9 @@ def main(argv=None):
         m.update(step=step, lr=local["lr"], scale=scaler.get_scale() if fp16 else 1.0)
         if prev is not None:
             m.update(t_log_prev=prev[0], t_ckpt_prev=prev[1], t_iter_prev=prev[2])
+        m.update(prompts_seen=(step + 1) * prompts_per_step,
+                 wall_elapsed_s=time.perf_counter() - t_loop0,
+                 train_elapsed_s=time.perf_counter() - t_loop0 - eval_total)
         if st.master:
             records.append(m)
             log.log_metrics(m)
@@ -192,12 +227,17 @@ def main(argv=None):
             save_checkpoint(policy_core, tokenizer, os.path.join(run_dir, f"ckpt_step{step + 1}"))
         t_ckpt = time.perf_counter() - t_ckpt0
 
+        t_eval = 0.0
+        if periodic.due(step):
+            t_eval = held_out_eval(step + 1, time.perf_counter() - t_loop0 - eval_total)
+            eval_total += t_eval
+
         if prof is not None:
             prof.step()
         snapshot.after_step(step)
         t_iter = time.perf_counter() - t_iter0
         accounting.append({"t_data": t_data, "t_step": local["t_step"], "t_log": t_log,
-                           "t_ckpt": t_ckpt, "t_iter": t_iter})
+                           "t_ckpt": t_ckpt, "t_eval": t_eval, "t_iter": t_iter})
         prev = (t_log, t_ckpt, t_iter)
         if step == 0:
             first = {"startup_total_s": startup_total, "stages_s": startup.stages,
@@ -210,6 +250,12 @@ def main(argv=None):
         prof.stop()
         write_profiler_outputs(prof, cfg, run_dir, st.rank)
     snapshot.stop()
+    train_time_s = time.perf_counter() - t_loop0 - eval_total
+    final_eval_s = 0.0
+    if periodic.enabled:            # last point of the subset curve, then (optionally) the full test set
+        final_eval_s = held_out_eval(cfg.run.max_steps, train_time_s)
+        if cfg.eval.final_full:
+            final_eval_s += held_out_eval(cfg.run.max_steps, train_time_s, full=True)
 
     # ---- summary ----
     if st.master and records:
@@ -221,9 +267,17 @@ def main(argv=None):
         summary = summarize(records, run_name, cfg.run.summary_skip, cfg.grpo.ppo_epochs, env["gpu_mem_gb"],
                             accounting=accounting)
         summary.update(profiling_level=cfg.profiling.level, startup_total_s=startup_total,
-                       final_checkpoint_s=t_final)
+                       final_checkpoint_s=t_final, train_time_s=train_time_s,
+                       eval_time_s=eval_total + final_eval_s, prompts_seen=cfg.run.max_steps * prompts_per_step,
+                       global_batch_prompts=prompts_per_step, micro_batch_seqs=cfg.parallel.micro_batch_seqs)
+        if log.evals:
+            start = [e for e in log.evals if e["step"] == 0 and not e.get("full")]
+            if start:                    # only a step-0 eval measures the untrained model
+                summary["eval_start"] = start[0]
+            summary["eval_final"] = log.evals[-1]
         log.write_summary(summary)
         print_summary(summary, fp16, run_dir)
+    log.close()
     teardown(st)
 
 

@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from eval.check_accuracy import possible_miss, report
+from eval.check_accuracy import gold_in_response, possible_miss, report, untagged_gold
 from eval.evaluate import default_out_dir, grade, gsm8k_gold, length_sorted_batches, summarize
 
 GOOD = "<reasoning>3 + 4 = 7</reasoning>\n<answer>7</answer>"
@@ -60,9 +60,9 @@ def test_check_accuracy_report(tmp_path):
     m = {"skipped_updates": 0, "scale": 1024.0, "format": 0.5, "correct": 0.25, "zero_adv_frac": 0.5,
          "resp_len_mean": 100.0, "truncated_frac": 0.25}
     (run / "metrics.jsonl").write_text("\n".join(json.dumps(dict(m, step=i)) for i in range(2)))
-    assert possible_miss(samples[0]) and not possible_miss(samples[1])
+    assert not possible_miss(samples[0]) and untagged_gold(samples[0]) and not possible_miss(samples[1])
     text = report(str(run))
-    assert "possible grading misses: 1" in text and "gold in response, graded wrong" in text
+    assert "possible grading misses: 0" in text and "gold computed but untagged: 1" in text
     assert "-> True" in text and "-> False" not in text          # grader self-test all pass
     assert "so the answer is 72 clips" in text                   # the miss is printed in full
 
@@ -96,3 +96,13 @@ def test_run_eval_greedy_on_tiny_model():
     # greedy decoding is deterministic: a second pass gives the same responses
     again, _ = run_eval(model, tok, problems, batch_size=2, max_new_tokens=5, device=torch.device("cpu"))
     assert [a["response"] for a in again] == [b["response"] for b in items]
+
+
+def test_gold_matching_ignores_numbers_inside_other_numbers():
+    s = lambda resp, pred="x", gold="82": {"gold": gold, "pred": pred, "correct": False, "response": resp}
+    assert not gold_in_response(s("the speed is 167.82 mph"))          # Nov 16 false alarm
+    assert not gold_in_response(s("about 820 people"))
+    assert gold_in_response(s("so 82 apples.")) and gold_in_response(s("total = 82"))
+    assert possible_miss(s("I get 82", pred="81"))                       # tagged, wrong, gold present
+    assert not possible_miss(s("I get 82", pred=""))                     # untagged: format failure
+    assert untagged_gold(s("I get 82", pred=""))

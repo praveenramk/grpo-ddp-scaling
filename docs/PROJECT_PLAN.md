@@ -373,7 +373,7 @@ Implement in this order. Each item lists what to build, how to measure it, and w
 
 ### Out of scope
 
-FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash-attn, and algorithm changes (dropping KL, skipping zero-advantage groups — the KL term still produces gradients for those groups, so skipping changes the objective). Mention these as future work in the report.
+FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash-attn, and algorithm changes (skipping zero-advantage groups, other loss changes). Mention these as future work in the report. One algorithm change was approved on November 19: the strong-scaling study drops the KL term (see the §10 revision note).
 
 ---
 
@@ -406,6 +406,23 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 ---
 
 ## 10. Two-week timeline
+
+> **Revision, November 19.** The study now runs in this order:
+>
+> 1. **Single-GPU baseline first.** Train end to end on one GPU (one 8-h `gpu` job) with a global batch of **12 prompts × 4 rollouts** (raised from 8 on Nov 19 so that 1, 2, 3 and 4 GPUs all split it evenly), with held-out GSM8K accuracy measured during training, and analyze its bottlenecks.
+> 2. **Then 2, 3 and 4 GPUs** as **strong scaling**: the same global batch, number of steps and LR schedule, with `grpo.global_batch_size: 12` (each GPU gets 12 / N prompts; the run stops if N does not divide 12).
+>
+> The goal is **time savings at the same accuracy**. A multi-GPU run must never report better accuracy; if it does, the setup is wrong (`analysis/curves.py` checks this against the 1-GPU 95% interval).
+>
+> Changes to the plan:
+>
+> - **S1 (micro-batching with `no_sync`) is now core.** One V100 cannot hold 48 sequences in a single pass.
+> - **No KL penalty in the study (approved).** `baseline_g12.yaml` sets `kl_coef: 0`, so no reference model is loaded and the `ref_logprobs` phase disappears.
+>   - Why: the unbounded k3 KL term caused the early loss blow-ups, and recent recipes (e.g. DAPO, Open-Reasoner-Zero) train without it.
+>   - Scope: the same setting is used on every GPU count. `base.yaml` keeps `kl_coef: 0.005` for the reference parity check.
+>   - Monitoring: drift is watched through the per-update KL to the rollout policy (`approx_kl_old`), entropy, clip fraction and held-out accuracy.
+> - **P2 and P3 become follow-ups.**
+> - **Config and progress:** `configs/experiments/baseline_g12.yaml` holds the baseline settings, and the progress rows live in `docs/TASKS.csv` (block B1).
 
 | Date | Milestone | Done when |
 |---|---|---|

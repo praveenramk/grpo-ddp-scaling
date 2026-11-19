@@ -76,6 +76,22 @@ $ENV/bin/python -m eval.check_accuracy runs/<run>                               
 comparison with other GRPO write-ups), format rate, truncation rate, settings and timing (model load, generation
 tok/s, time per batch); `eval_items.jsonl` holds every response. Add `--limit 64` for a quick check.
 
+## Single-GPU baseline and training metrics
+
+```bash
+# calibration (gpu-short, 20 steps, eval off): pick micro_batch_seqs and measure s/step
+RUN_NAME=cal_m4 sbatch scripts/slurm/train_1gpu.sbatch --config configs/experiments/baseline_g12.yaml \
+    --set run.max_steps=20 --set eval.every=0 --set run.save_final=false
+# the 8-h baseline (gpu partition)
+RUN_NAME=baseline_1gpu sbatch -p gpu --time=08:00:00 scripts/slurm/train_1gpu.sbatch \
+    --config configs/experiments/baseline_g12.yaml
+# curves (PNG + CSV) and the accuracy-parity check across runs
+$ENV/bin/python -m analysis.curves runs/baseline_1gpu [runs/<2-GPU run> ...]
+```
+
+Live dashboard: on the login node run `$ENV/bin/tensorboard --logdir runs --port 6006`, then on your PC
+`ssh -L 6006:localhost:6006 <user>@<that login node>` and open http://localhost:6006.
+
 ## Analysis
 
 ```bash

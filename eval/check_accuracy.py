@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from eval.grader import SELF_TEST_PAIRS, is_correct
@@ -20,11 +21,23 @@ def read_jsonl(path: str) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def possible_miss(sample: dict) -> bool:
-    """Gold string appears in the response but the answer was graded wrong. Only golds of 2+
-    characters count, since single digits appear in almost any response."""
+def gold_in_response(sample: dict) -> bool:
+    """The gold appears in the response as a whole number (not inside a longer one, so gold 82
+    does not match 167.82). Only golds of 2+ characters count: single digits appear everywhere."""
     gold = str(sample["gold"]).strip()
-    return len(gold) >= 2 and gold in sample.get("response", "") and not sample["correct"]
+    if len(gold) < 2:
+        return False
+    return re.search(rf"(?<![\d.]){re.escape(gold)}(?![\d]|\.\d)", sample.get("response", "")) is not None
+
+
+def possible_miss(sample: dict) -> bool:
+    """A real grading suspect: there IS an <answer>, it was graded wrong, yet the gold appears."""
+    return bool(sample["pred"]) and not sample["correct"] and gold_in_response(sample)
+
+
+def untagged_gold(sample: dict) -> bool:
+    """The model computed the gold but gave no <answer> tag: a format failure, correctly no credit."""
+    return not sample["pred"] and gold_in_response(sample)
 
 
 def report(run_dir: str) -> str:
@@ -42,11 +55,14 @@ def report(run_dir: str) -> str:
     out.append(f"\n2) Logged samples ({len(samples)} steps, first rollout of each step):")
     misses = [s for s in samples if possible_miss(s)]
     for s in samples:
-        flag = "  <-- gold in response, graded wrong" if possible_miss(s) else ""
+        flag = ("  <-- gold in response, graded wrong" if possible_miss(s) else
+                "  (gold in response, but no <answer> tag)" if untagged_gold(s) else "")
         out.append(f"   step {s['step']:3d} | fmt {s['format']:.0f} | correct {str(s['correct']):5} | "
                    f"gold {str(s['gold'])!r:14.14} | pred {s['pred']!r:22.22}{flag}")
     empty = sum(1 for s in samples if not s["pred"])
-    out.append(f"   empty predictions: {empty}/{len(samples)} | possible grading misses: {len(misses)}")
+    untagged = sum(1 for s in samples if untagged_gold(s))
+    out.append(f"   empty predictions: {empty}/{len(samples)} | possible grading misses: {len(misses)} | "
+               f"gold computed but untagged: {untagged}")
 
     out.append("\n3) Per step: skipped updates, loss scale, format, accuracy, length, truncation:")
     for m in metrics:
