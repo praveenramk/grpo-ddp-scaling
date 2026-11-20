@@ -46,6 +46,9 @@ run:
   save_final: false
   summary_skip: 2        # warm-up steps excluded from averages
   tensorboard: true      # scalars to runs/<run>/tb (rank 0)
+  log: all               # all | essential (metrics.jsonl keeps only training signals, loss, timing)
+  samples_every: 1       # one sample per N steps to samples.jsonl (0 = none; parity needs 1)
+  stop_after: 0          # > 0: stop after N steps; the LR schedule still uses max_steps (pilots, resume)
 eval:                    # held-out accuracy during training (greedy, GSM8K test, same grader)
   every: 0               # every N steps; 0 = off (timing runs)
   n_problems: 200        # fixed subset: first N test problems

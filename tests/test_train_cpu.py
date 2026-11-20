@@ -168,3 +168,23 @@ def test_start_accuracy_only_from_step_zero(tmp_path, monkeypatch):
     _, _, summary = run_main(tmp_path, monkeypatch, "eval.every=2", "eval.n_problems=4", "eval.batch_size=4",
                              "eval.at_start=false", "eval.final_full=false", steps=2, name="nostart")
     assert "eval_start" not in summary and summary["eval_final"]["step"] == 2
+
+
+def test_stop_after_keeps_schedule_and_evals(tmp_path, monkeypatch):
+    """run.stop_after=3 of a 6-step schedule: same LR as the first 3 steps of the full run, evals at
+    0, 2 and 3 (no duplicate at the end), summary marks the early stop. Essential logging is lean."""
+    import eval.periodic as periodic_mod
+    from profiling.logger import ESSENTIAL_KEYS
+    monkeypatch.setattr(periodic_mod, "load_gsm8k", lambda limit: [(f"test {i}", "1") for i in range(5)])
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    _, full, _ = run_main(tmp_path / "a", monkeypatch, steps=6, name="full6")
+    run, metrics, summary = run_main(tmp_path / "b", monkeypatch, "run.stop_after=3", "eval.every=2",
+                                     "eval.n_problems=5", "eval.final_full=false", "run.log=essential",
+                                     "run.samples_every=0", "run.tensorboard=false", steps=6, name="stop3")
+    assert [m["lr"] for m in metrics] == [m["lr"] for m in full[:3]]
+    curve = [json.loads(line) for line in (run / "eval_curve.jsonl").read_text().splitlines()]
+    assert [c["step"] for c in curve] == [0, 2, 3]
+    assert summary["steps"] == 3 and summary["stopped_early_at"] == 3 and summary["prompts_seen"] == 6
+    assert all(set(m) <= ESSENTIAL_KEYS for m in metrics)
+    assert "peak_mem_by_phase_gb" in summary and (run / "samples.jsonl").read_text() == ""

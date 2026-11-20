@@ -12,12 +12,17 @@ grpo:
                          # The k3 KL term caused the early loss blow-ups; dropping it also saves ~1 GB and one
                          # forward pass per step. Same setting on every GPU count. base.yaml keeps 0.005 (parity).
 parallel:
-  micro_batch_seqs: 4    # 48 sequences on 1 GPU in 12 micro-batches of 4 (gradient accumulation; ~today's peak memory)
+  micro_batch_seqs: 4    # 48 sequences on 1 GPU in 12 micro-batches of 4. Calibrated Nov 19: micro 4 = 19.7 s/step,
+                         # peak 17.3 GB (runs/cal_g12_m4); micro 8 = 19.0 s/step but peak 25.6 GB with allocator OOM
+                         # retries (runs/cal_g12_m8). 4 also divides the per-GPU load at 1-4 GPUs (48/24/16/12).
 run:
   max_steps: 1000        # placeholder (1500 at 8 prompts, scaled for 1.5x the work per step): set from the
                          # calibration runs to fill ~7.5 h on the gpu partition
   save_every: 500        # HF checkpoints ckpt_step500, ckpt_step1000, ...
   save_final: true       # ckpt_final, for eval.evaluate
+  log: essential         # metrics.jsonl: training signals, loss and timing only (summary.json stays complete)
+  samples_every: 0       # no samples.jsonl
+  tensorboard: false     # live view: tail the console log; PNGs from analysis/curves.py afterwards
 eval:
   every: 50              # 200 GSM8K test problems, greedy, every 50 steps
   n_problems: 200

@@ -290,6 +290,8 @@ Nothing else crosses GPUs: no weights during generation, no rollouts, no advanta
 
 `runs/<run_name>/` (written by rank 0; `profiling/logger.py`):
 
+All per-step writes go through one background thread (`profiling/async_writer.py`): files stay open and are flushed every 10 s, so the training thread never waits on Explorer's NFS storage (each open/close/flush there costs up to seconds). With `run.log: essential` (the strong-scaling config), `metrics.jsonl` keeps only `ESSENTIAL_KEYS`: training signals, loss, `t_*` phase times, tok/s, peak memory and elapsed time. `summary.json` is always complete. `run.samples_every: 0` turns off `samples.jsonl`, and `run.tensorboard: false` turns off `tb/`.
+
 | File | Content |
 |---|---|
 | `config.json` | Fully resolved config, plus environment (GPU, world size, host, Slurm job and partition, torch/CUDA/NCCL/transformers versions, attention implementation, data source, problem count) |

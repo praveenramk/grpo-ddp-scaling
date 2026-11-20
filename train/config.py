@@ -89,6 +89,10 @@ class RunCfg:
     save_final: bool = False
     summary_skip: int = 2
     tensorboard: bool = True     # scalars to runs/<run>/tb (rank 0); skipped if tensorboard is missing
+    log: str = "all"             # all | essential (metrics.jsonl keeps only the core training/timing keys;
+                                 #   summary.json is always complete)
+    samples_every: int = 1       # write one sample to samples.jsonl every N steps (0 = never)
+    stop_after: int = 0          # > 0: stop after this many steps; the LR schedule still uses max_steps
 
 
 @dataclass
@@ -138,6 +142,7 @@ CHOICES = {
     ("precision", "mode"): {"fp16", "fp32"},
     ("parallel", "comm_hook"): {"none", "fp16"},
     ("profiling", "level"): {"minimal", "standard", "full"},
+    ("run", "log"): {"all", "essential"},
 }
 
 

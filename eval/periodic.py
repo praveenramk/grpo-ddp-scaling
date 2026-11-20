@@ -44,6 +44,12 @@ def counts_to_result(c: dict) -> dict:
             "generated_tokens": int(c["generated_tokens"])}
 
 
+def steps_to_run(cfg) -> int:
+    """Steps this run executes: run.stop_after if set (and smaller), else run.max_steps."""
+    s = cfg.run.stop_after
+    return min(s, cfg.run.max_steps) if s > 0 else cfg.run.max_steps
+
+
 class PeriodicEval:
     def __init__(self, cfg, st, tokenizer, autocast, problems: list[tuple[str, str]] | None = None):
         self.cfg, self.st, self.tokenizer, self.autocast = cfg, st, tokenizer, autocast
@@ -57,7 +63,7 @@ class PeriodicEval:
 
     def due(self, step: int) -> bool:
         """After 0-based step `step` (the final step is handled by run_final)."""
-        return self.enabled and (step + 1) % self.cfg.eval.every == 0 and step + 1 < self.cfg.run.max_steps
+        return self.enabled and (step + 1) % self.cfg.eval.every == 0 and step + 1 < steps_to_run(self.cfg)
 
     def run(self, model, full: bool = False) -> tuple[dict, float]:
         """(result, seconds). All ranks must call this together."""

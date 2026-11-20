@@ -58,10 +58,12 @@ def test_run_logger_files(tmp_path):
     log.log_metrics({"a": 1})
     log.log_metrics({"a": 2})
     log.write_summary({"ok": True})
+    log.drain()                                   # per-step files are written by the background writer
     cfg = json.loads((tmp_path / "run" / "config.json").read_text())
     assert cfg["config"]["grpo"]["K"] == 4 and cfg["data_source"] == "s" and cfg["n_problems"] == 3
     assert len((tmp_path / "run" / "metrics.jsonl").read_text().splitlines()) == 2
     assert (tmp_path / "run" / "samples.jsonl").exists()
+    log.close()
     RunLogger(str(tmp_path / "other"), master=False).log_metrics({"a": 1})
     assert not (tmp_path / "other").exists()
 
@@ -164,3 +166,66 @@ def test_tensorboard_one_record_per_step_and_readable(tmp_path):
     acc = {v.tag: (e.step, v.simple_value) for e in scalar_events[5:] for v in e.summary.value}
     assert acc["eval/accuracy_full"] == (5, 0.25)
     assert acc["eval/accuracy_vs_train_seconds_full"] == (12, 0.25)
+
+
+# ---- background writer, essential logging (B1.14) ----
+
+def test_async_writer_order_single_open_and_close(tmp_path, monkeypatch, capsys):
+    import builtins
+    from profiling.async_writer import AsyncWriter
+    opens = []
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda p, *a, **k: (opens.append(str(p)), real_open(p, *a, **k))[1])
+    w = AsyncWriter(flush_secs=60)
+    path = str(tmp_path / "m.jsonl")
+    for i in range(200):
+        w.write(path, f"{i}\n")
+        w.console(f"line {i}")
+    w.drain()
+    assert (tmp_path / "m.jsonl").read_text().splitlines() == [str(i) for i in range(200)]
+    w.write(path, "last\n")
+    w.close()
+    w.close()                                                     # idempotent
+    assert (tmp_path / "m.jsonl").read_text().splitlines()[-1] == "last"
+    assert opens.count(path) == 1                                 # opened once, never reopened
+    out = capsys.readouterr().out.splitlines()
+    assert out == [f"line {i}" for i in range(200)]
+
+
+def test_async_writer_reraises_errors(tmp_path):
+    from profiling.async_writer import AsyncWriter
+    w = AsyncWriter()
+    w.call(lambda: 1 / 0)
+    with pytest.raises(RuntimeError):
+        w.drain()
+    w.close()
+
+
+def test_essential_logging_filters_metrics_and_samples(tmp_path):
+    from profiling.logger import ESSENTIAL_KEYS
+    run = tmp_path / "run"
+    log = RunLogger(str(run), master=True, log="essential", samples_every=0)
+    full = dict(rec(0), adv_std=0.3, ratio_max=1.4, prompt_len_mean=120.0, cpu_util_main=50.0, mem_update=17.0)
+    log.log_metrics(full)
+    log.log_sample({"text": "x"}, step=0)
+    log.close()
+    written = json.loads((run / "metrics.jsonl").read_text())
+    assert set(written) <= ESSENTIAL_KEYS and {"loss", "reward", "t_step", "step"} <= set(written)
+    assert "adv_std" not in written and "cpu_util_main" not in written and "mem_update" not in written
+    assert (run / "samples.jsonl").read_text() == ""
+    assert not (run / "tb").exists()
+
+
+def test_samples_every_n_steps(tmp_path):
+    run = tmp_path / "run"
+    log = RunLogger(str(run), master=True, samples_every=3)
+    for step in range(7):
+        log.log_sample({"step": step}, step=step)
+    log.close()
+    assert [json.loads(x)["step"] for x in (run / "samples.jsonl").read_text().splitlines()] == [0, 3, 6]
+
+
+def test_step_line_lean():
+    line = step_line(dict(rec(0), entropy=1.3, approx_kl_old=0.05, clip_frac=0.2, mem_peak=17.3), 1000, lean=True)
+    assert line.startswith("step    1/1000 | reward") and "loss" in line and "ent 1.30 kl_old 0.0500" in line
+    assert "roll tok/s" not in line and "zero-adv" not in line and "peak 17.3 GB" in line

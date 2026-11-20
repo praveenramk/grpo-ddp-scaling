@@ -74,11 +74,30 @@ def collect_env(st, cfg, model, tokenizer, data_source: str, n_problems: int, eo
     return env
 
 
+# run.log = essential: the only keys written to metrics.jsonl each step (training signals, loss, timing).
+# Everything else is still computed and still summarized in summary.json (from the in-memory records).
+ESSENTIAL_KEYS = frozenset(
+    ["step", "lr", "prompts_seen", "train_elapsed_s", "wall_elapsed_s",
+     "loss", "pg_loss", "kl_loss", "grad_norm", "scale", "skipped_updates",
+     "reward", "format", "correct", "zero_adv_frac",
+     "entropy", "approx_kl_old", "clip_frac", "kl_ref",
+     "resp_len_mean", "truncated_frac",
+     "t_step", "t_data", "t_log_prev", "t_ckpt_prev", "t_iter_prev",
+     "rollout_tok_per_s", "train_tok_per_s", "rollout_tokens", "train_tokens", "rollout_imbalance",
+     "mem_peak"] + [f"t_{p}" for p in PHASE_NAMES])
+
+
 class RunLogger:
-    def __init__(self, run_dir: str, master: bool, tensorboard: bool = False):
+    """Rank 0 writes; other ranks no-op. Per-step files go through a background AsyncWriter (files kept
+    open, flushed every few seconds), so the training thread never waits on the (NFS) filesystem."""
+
+    def __init__(self, run_dir: str, master: bool, tensorboard: bool = False, log: str = "all",
+                 samples_every: int = 1, flush_secs: float = 10.0):
         self.run_dir, self.master = run_dir, master
+        self.essential, self.samples_every = log == "essential", samples_every
         self.evals: list[dict] = []
         self.tb = None
+        self.writer = None
         if master:
             os.makedirs(run_dir, exist_ok=True)
             for name in ("metrics.jsonl", "samples.jsonl", "eval_curve.jsonl"):
@@ -89,6 +108,8 @@ class RunLogger:
                     self.tb = ScalarEventWriter(self.path("tb"))
                 except Exception as e:   # tensorboard not installed: logs still go to the JSON files
                     print(f"TensorBoard disabled: {e}", flush=True)
+            from profiling.async_writer import AsyncWriter
+            self.writer = AsyncWriter(flush_secs=flush_secs)
 
     def path(self, name: str) -> str:
         return os.path.join(self.run_dir, name)
@@ -100,16 +121,33 @@ class RunLogger:
                 json.dump({"run_name": run_name, "config": resolved_cfg, **env}, f, indent=2)
 
     def _append(self, name: str, obj: dict) -> None:
-        if self.master:
-            with open(self.path(name), "a") as f:
-                f.write(json.dumps(obj) + "\n")
+        if self.writer is not None:
+            self.writer.write(self.path(name), json.dumps(obj) + "\n")
+
+    def _tb(self, scalars: dict, step: int) -> None:
+        if self.tb is not None and self.writer is not None:
+            tb = self.tb
+            self.writer.call(lambda: tb.add_scalars(scalars, step=step))
+
+    def console(self, line: str) -> None:
+        """A console line, printed in order by the writer thread (rank 0 only)."""
+        if self.writer is not None:
+            self.writer.console(line)
+
+    def drain(self) -> None:
+        if self.writer is not None:
+            self.writer.drain()
 
     def log_metrics(self, m: dict) -> None:
+        if not self.master:
+            return
+        if self.essential:
+            m = {k: v for k, v in m.items() if k in ESSENTIAL_KEYS}
         self._append("metrics.jsonl", m)
         if self.tb is not None:
-            self.tb.add_scalars({tb_tag(k): v for k, v in m.items()          # one record per step
-                                 if k != "step" and isinstance(v, (int, float)) and not isinstance(v, bool)
-                                 and math.isfinite(v)}, step=int(m["step"]) + 1)   # steps completed
+            self._tb({tb_tag(k): v for k, v in m.items()          # one record per step
+                      if k != "step" and isinstance(v, (int, float)) and not isinstance(v, bool)
+                      and math.isfinite(v)}, step=int(m["step"]) + 1)   # steps completed
 
     def log_eval(self, e: dict) -> None:
         """One held-out eval point (eval_curve.jsonl + TensorBoard eval/*)."""
@@ -117,21 +155,28 @@ class RunLogger:
             return
         self.evals.append(e)
         self._append("eval_curve.jsonl", e)
-        if self.tb is not None:
-            suffix = "_full" if e.get("full") else ""
-            self.tb.add_scalars({f"eval/{k}{suffix}": e[k]
-                                 for k in ("accuracy", "exact_match", "format", "truncated", "t_eval")},
-                                step=int(e["step"]))
-            self.tb.add_scalars({"eval/accuracy_vs_train_seconds" + suffix: e["accuracy"]},
-                                step=int(e["train_elapsed_s"]))
+        if self.tb is None:
+            return
+        suffix = "_full" if e.get("full") else ""
+        self._tb({f"eval/{k}{suffix}": e[k] for k in ("accuracy", "exact_match", "format", "truncated", "t_eval")},
+                 step=int(e["step"]))
+        self._tb({"eval/accuracy_vs_train_seconds" + suffix: e["accuracy"]}, step=int(e["train_elapsed_s"]))
 
     def close(self) -> None:
-        if self.tb is not None:
-            self.tb.close()
-            self.tb = None
+        """Flush and close everything (idempotent). Call on every exit path."""
+        writer, self.writer = self.writer, None
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            if self.tb is not None:
+                self.tb.close()
+                self.tb = None
 
-    def log_sample(self, s: dict) -> None:
-        self._append("samples.jsonl", s)
+    def log_sample(self, s: dict, step: int = 0) -> None:
+        """Every run.samples_every steps (0 = never)."""
+        if self.samples_every > 0 and step % self.samples_every == 0:
+            self._append("samples.jsonl", s)
 
     def write_summary(self, summary: dict) -> None:
         if self.master:
@@ -139,7 +184,25 @@ class RunLogger:
                 json.dump(summary, f, indent=2)
 
 
-def step_line(m: dict, max_steps: int) -> str:
+def step_line_lean(m: dict, max_steps: int) -> str:
+    """run.log = essential: training signals, loss, step time and peak memory only."""
+    line = (f"step {m['step'] + 1:4d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
+            f"acc {m['correct']:.2f} | loss {m['loss']:+.4f} gnorm {m['grad_norm']:.2f}")
+    if int(m.get("skipped_updates", 0)):
+        line += f" skip {int(m['skipped_updates'])}"
+    if "clip_frac" in m:
+        kl = f"kl {m['kl_ref']:.4f}" if "kl_ref" in m else f"kl_old {m['approx_kl_old']:.4f}"
+        ent = f"ent {m['entropy']:.2f} " if "entropy" in m else ""
+        line += f" | {ent}{kl} clip {m['clip_frac']:.2f}"
+    line += f" | len {m['resp_len_mean']:.0f} trunc {m['truncated_frac']:.2f} | {m['t_step']:.1f}s"
+    if "mem_peak" in m:
+        line += f" | peak {m['mem_peak']:.1f} GB"
+    return line
+
+
+def step_line(m: dict, max_steps: int, lean: bool = False) -> str:
+    if lean:
+        return step_line_lean(m, max_steps)
     head = (f"step {m['step'] + 1:3d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
             f"acc {m['correct']:.2f} zero-adv {m['zero_adv_frac']:.2f} | loss {m['loss']:+.4f} "
             f"gnorm {m['grad_norm']:.3f} scale {m['scale']:.0f} skip {int(m['skipped_updates'])} | "

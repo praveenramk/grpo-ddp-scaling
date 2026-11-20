@@ -89,7 +89,7 @@ RUN_NAME=baseline_1gpu sbatch -p gpu --time=08:00:00 scripts/slurm/train_1gpu.sb
 $ENV/bin/python -m analysis.curves runs/baseline_1gpu [runs/<2-GPU run> ...]
 ```
 
-Live dashboard: on the login node run `$ENV/bin/tensorboard --logdir runs --port 6006`, then on your PC
+Live dashboard (runs with `run.tensorboard: true`; the baseline config turns it off, so `tail -f` its Slurm log instead): on the login node run `$ENV/bin/tensorboard --logdir runs --port 6006`, then on your PC
 `ssh -L 6006:localhost:6006 <user>@<that login node>` and open http://localhost:6006.
 
 ## Analysis
