@@ -24,7 +24,7 @@ from train.advantages import group_advantages
 from train.distributed import DistState
 from train.logprobs import token_logprobs, token_logprobs_and_entropy
 from train.loss import add_stats, grpo_loss_stats, grpo_per_response, stats_to_local
-from train.rewards import score_texts
+from train.rewards import combine_rewards, score_texts
 from train.rollout import build_masks, generate, valid_mask_from
 from train.schedule import get_lr
 
@@ -161,7 +161,8 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
                 golds = [a for a in answers for _ in range(K)]
                 fmt, cor, preds = score_texts(texts, golds)
             with subphase("advantages"):
-                rewards = torch.tensor([f + c for f, c in zip(fmt, cor)], dtype=torch.float32).view(B, K)
+                rewards = torch.tensor(combine_rewards(fmt, cor, cfg.grpo.format_reward),
+                                       dtype=torch.float32).view(B, K)
                 adv_bk, zero_adv_frac = group_advantages(rewards)
                 adv = adv_bk.to(dev).reshape(n_rows)                       # one advantage per sequence
                 valid_mask = valid_mask_from(masks.action_mask, B, K)

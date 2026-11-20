@@ -24,6 +24,12 @@ def correctness_score(pred: str, gold: str) -> float:
     return CORRECT_REWARD if is_correct(pred, gold) else 0.0
 
 
+def combine_rewards(fmt: list[float], cor: list[float], format_weight: float = 1.0) -> list[float]:
+    """Per-response reward = format_weight * [format ok] + correctness score.
+    format_weight = 1.0 is the reference reward (fmt + cor); 0 means correctness only."""
+    return [format_weight * (f > 0) + c for f, c in zip(fmt, cor)]
+
+
 def score_texts(texts: list[str], golds: list[str]) -> tuple[list[float], list[float], list[str]]:
     """Return (format scores, correctness scores, extracted predictions), one per text."""
     preds = [extract_xml_answer(t) for t in texts]

@@ -46,6 +46,7 @@ class GrpoCfg:
     kl_coef: float = 0.005
     temperature: float = 1.0
     top_p: float = 0.9
+    format_reward: float = 1.0   # weight of the format reward (reference: 1.0; correctness is always 2.0)
 
 
 @dataclass

@@ -188,3 +188,15 @@ def test_stop_after_keeps_schedule_and_evals(tmp_path, monkeypatch):
     assert summary["steps"] == 3 and summary["stopped_early_at"] == 3 and summary["prompts_seen"] == 6
     assert all(set(m) <= ESSENTIAL_KEYS for m in metrics)
     assert "peak_mem_by_phase_gb" in summary and (run / "samples.jsonl").read_text() == ""
+
+
+def test_format_weight_zero_and_one_epoch(tmp_path, monkeypatch):
+    """grpo.format_reward=0: reward is correctness only (format is still logged as compliance).
+    ppo_epochs=1: the update is on-policy, so the ratio is 1 and the PPO clip never activates."""
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "grpo.format_reward=0.0", "grpo.ppo_epochs=1",
+                                     "grpo.kl_coef=0.0", steps=3, name="nofmt")
+    for m in metrics:
+        assert abs(m["reward"] - 2.0 * m["correct"]) < 1e-6
+        assert 0.0 <= m["format"] <= 1.0
+        assert m["clip_frac"] == 0.0 and abs(m["ratio_mean"] - 1.0) < 1e-4
+    assert summary["total_updates"] == 3
