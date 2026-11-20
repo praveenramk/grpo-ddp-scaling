@@ -85,8 +85,8 @@ class RunLogger:
                 open(self.path(name), "w").close()
             if tensorboard:
                 try:
-                    from torch.utils.tensorboard import SummaryWriter
-                    self.tb = SummaryWriter(log_dir=self.path("tb"))
+                    from profiling.tb_writer import ScalarEventWriter
+                    self.tb = ScalarEventWriter(self.path("tb"))
                 except Exception as e:   # tensorboard not installed: logs still go to the JSON files
                     print(f"TensorBoard disabled: {e}", flush=True)
 
@@ -107,10 +107,9 @@ class RunLogger:
     def log_metrics(self, m: dict) -> None:
         self._append("metrics.jsonl", m)
         if self.tb is not None:
-            step = int(m["step"]) + 1                      # steps completed
-            for k, v in m.items():
-                if k != "step" and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-                    self.tb.add_scalar(tb_tag(k), v, step)
+            self.tb.add_scalars({tb_tag(k): v for k, v in m.items()          # one record per step
+                                 if k != "step" and isinstance(v, (int, float)) and not isinstance(v, bool)
+                                 and math.isfinite(v)}, step=int(m["step"]) + 1)   # steps completed
 
     def log_eval(self, e: dict) -> None:
         """One held-out eval point (eval_curve.jsonl + TensorBoard eval/*)."""
@@ -119,11 +118,12 @@ class RunLogger:
         self.evals.append(e)
         self._append("eval_curve.jsonl", e)
         if self.tb is not None:
-            step = int(e["step"])
-            for k in ("accuracy", "exact_match", "format", "truncated", "t_eval"):
-                self.tb.add_scalar(f"eval/{k}" + ("_full" if e.get("full") else ""), e[k], step)
-            self.tb.add_scalar("eval/accuracy_vs_train_seconds", e["accuracy"], int(e["train_elapsed_s"]))
-            self.tb.flush()
+            suffix = "_full" if e.get("full") else ""
+            self.tb.add_scalars({f"eval/{k}{suffix}": e[k]
+                                 for k in ("accuracy", "exact_match", "format", "truncated", "t_eval")},
+                                step=int(e["step"]))
+            self.tb.add_scalars({"eval/accuracy_vs_train_seconds" + suffix: e["accuracy"]},
+                                step=int(e["train_elapsed_s"]))
 
     def close(self) -> None:
         if self.tb is not None:

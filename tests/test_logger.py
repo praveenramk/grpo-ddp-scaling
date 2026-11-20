@@ -132,3 +132,35 @@ def test_run_logger_tensorboard_and_eval_curve(tmp_path):
     assert any((run / "tb").iterdir())
     curve = [json.loads(line) for line in (run / "eval_curve.jsonl").read_text().splitlines()]
     assert curve[0]["accuracy"] == 0.15 and log.evals[0]["n"] == 200
+
+
+def _read_events(run):
+    from tensorboard.backend.event_processing.event_file_loader import RawEventFileLoader
+    from tensorboard.compat.proto.event_pb2 import Event
+    files = list((run / "tb").glob("events.out.tfevents.*"))
+    assert len(files) == 1
+    return [Event.FromString(r) for r in RawEventFileLoader(str(files[0])).Load()]
+
+
+def test_tensorboard_one_record_per_step_and_readable(tmp_path):
+    """The writer must not reopen the file per scalar (that cost ~89 s/step on Explorer's network
+    filesystem): one file, one event record per logged step, values readable by TensorBoard."""
+    pytest.importorskip("tensorboard")
+    run = tmp_path / "run"
+    log = RunLogger(str(run), master=True, tensorboard=True)
+    for step in range(5):
+        log.log_metrics({"step": step, **{f"reward_{i}": float(step + i) for i in range(100)},
+                         "loss": float("nan"), "flag": True})
+    log.log_eval({"step": 5, "train_elapsed_s": 12.7, "t_eval": 3.0, "full": True, "accuracy": 0.25,
+                  "exact_match": 0.2, "format": 0.9, "truncated": 0.0})
+    log.close()
+    events = _read_events(run)
+    assert events[0].file_version == "brain.Event:2"
+    scalar_events = [e for e in events if e.HasField("summary")]
+    assert len(scalar_events) == 5 + 2                               # 5 steps + 2 eval records
+    last = scalar_events[4]
+    vals = {v.tag: v.simple_value for v in last.summary.value}
+    assert last.step == 5 and vals["reward/reward_7"] == 11.0 and len(vals) == 100   # NaN and bools dropped
+    acc = {v.tag: (e.step, v.simple_value) for e in scalar_events[5:] for v in e.summary.value}
+    assert acc["eval/accuracy_full"] == (5, 0.25)
+    assert acc["eval/accuracy_vs_train_seconds_full"] == (12, 0.25)
