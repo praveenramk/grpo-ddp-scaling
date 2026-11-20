@@ -76,7 +76,8 @@ def final_eval(run: dict) -> dict | None:
 
 # settings that must match for a strong-scaling comparison: (section, key, label)
 MATCHED = [("run", "max_steps", "steps"), ("optim", "lr", "lr"), ("optim", "min_lr", "min_lr"),
-           ("optim", "warmup_frac", "warmup_frac"), ("grpo", "K", "K"), ("grpo", "kl_coef", "kl_coef")]
+           ("optim", "warmup_frac", "warmup_frac"), ("grpo", "K", "K"), ("grpo", "kl_coef", "kl_coef"),
+           ("grpo", "ppo_epochs", "ppo_epochs"), ("grpo", "format_reward", "format_reward")]
 
 
 def _setting(run: dict, sec: str, key: str):

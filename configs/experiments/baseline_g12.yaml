@@ -1,4 +1,5 @@
-# Single-GPU baseline for the strong-scaling study (Nov 19 plan).
+# Strong-scaling study config (Nov 19 plan, settings fixed Nov 20). 1-GPU baseline: runs/fmt0.25_ep1
+#   (held-out GSM8K 14.5% -> 48.4% [45.8-51.1] on all 1,319 test problems, 57.8 min of training).
 #   Global batch: 12 prompts x 4 rollouts = 48 responses per optimizer step, on EVERY GPU count.
 #   12 splits evenly over 1, 2, 3 and 4 GPUs (12 / 6 / 4 / 3 prompts per GPU); train.py derives the
 #   per-GPU batch and stops if the world size does not divide it, so the command is the same everywhere:
@@ -11,20 +12,27 @@ grpo:
   kl_coef: 0.0           # no KL penalty and no reference model (approved Nov 19; as in DAPO / Open-Reasoner-Zero).
                          # The k3 KL term caused the early loss blow-ups; dropping it also saves ~1 GB and one
                          # forward pass per step. Same setting on every GPU count. base.yaml keeps 0.005 (parity).
+  ppo_epochs: 1          # one update per batch of rollouts (on-policy: ratio = 1, the PPO clip never activates).
+                         # The 4-epoch pilots drifted (clip fraction 0.2-0.3) and blew up; 1 epoch also cuts the
+                         # update phase ~4x (step 18.6 s -> 11.5 s). Approved Nov 20.
+  format_reward: 0.25    # format weight (reference 1.0; correct answer = 2.0). 0.25 kept entropy and format stable;
+                         # 0 reached the same accuracy but entropy rose late in the run (runs/fmt0.0_ep1). Approved Nov 20.
+optim:
+  lr: 2.0e-6             # reference 1e-5. Pilots: 1e-5 and 3e-6 blew up (entropy 2-3.5) once lr passed ~2-2.5e-6
+  min_lr: 2.0e-7         # (runs/pilot_lr*). Approved Nov 20.
 parallel:
   micro_batch_seqs: 4    # 48 sequences on 1 GPU in 12 micro-batches of 4. Calibrated Nov 19: micro 4 = 19.7 s/step,
                          # peak 17.3 GB (runs/cal_g12_m4); micro 8 = 19.0 s/step but peak 25.6 GB with allocator OOM
                          # retries (runs/cal_g12_m8). 4 also divides the per-GPU load at 1-4 GPUs (48/24/16/12).
 run:
-  max_steps: 1000        # placeholder (1500 at 8 prompts, scaled for 1.5x the work per step): set from the
-                         # calibration runs to fill ~7.5 h on the gpu partition
-  save_every: 500        # HF checkpoints ckpt_step500, ckpt_step1000, ...
+  max_steps: 300         # 3,600 prompts; ~58 min of training on 1 GPU (runs/fmt0.25_ep1, the 1-GPU baseline)
+  save_every: 0          # only ckpt_final
   save_final: true       # ckpt_final, for eval.evaluate
   log: essential         # metrics.jsonl: training signals, loss and timing only (summary.json stays complete)
   samples_every: 0       # no samples.jsonl
   tensorboard: false     # live view: tail the console log; PNGs from analysis/curves.py afterwards
 eval:
-  every: 50              # 200 GSM8K test problems, greedy, every 50 steps
+  every: 25              # 200 GSM8K test problems, greedy, every 25 steps
   n_problems: 200
   batch_size: 32
   at_start: true

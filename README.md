@@ -79,14 +79,12 @@ tok/s, time per batch); `eval_items.jsonl` holds every response. Add `--limit 64
 ## Single-GPU baseline and training metrics
 
 ```bash
-# calibration (gpu-short, 20 steps, eval off): pick micro_batch_seqs and measure s/step
-RUN_NAME=cal_m4 sbatch scripts/slurm/train_1gpu.sbatch --config configs/experiments/baseline_g12.yaml \
-    --set run.max_steps=20 --set eval.every=0 --set run.save_final=false
-# the 8-h baseline (gpu partition)
-RUN_NAME=baseline_1gpu sbatch -p gpu --time=08:00:00 scripts/slurm/train_1gpu.sbatch \
-    --config configs/experiments/baseline_g12.yaml
-# curves (PNG + CSV) and the accuracy-parity check across runs
-$ENV/bin/python -m analysis.curves runs/baseline_1gpu [runs/<2-GPU run> ...]
+# 1-GPU baseline (gpu-short, ~1.3 h; the study's baseline is runs/fmt0.25_ep1)
+RUN_NAME=base_1gpu sbatch scripts/slurm/train_1gpu.sbatch --config configs/experiments/baseline_g12.yaml
+# strong scaling: same config and command, the global batch of 12 prompts is split over the GPUs
+RUN_NAME=base_2gpu sbatch scripts/slurm/train_2gpu.sbatch --config configs/experiments/baseline_g12.yaml
+# curves (PNG + CSV) and the accuracy-parity check across runs (the first run is the reference)
+$ENV/bin/python -m analysis.curves runs/fmt0.25_ep1 runs/base_2gpu
 ```
 
 Live dashboard (runs with `run.tensorboard: true`; the baseline config turns it off, so `tail -f` its Slurm log instead): on the login node run `$ENV/bin/tensorboard --logdir runs --port 6006`, then on your PC

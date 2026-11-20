@@ -74,6 +74,11 @@ class PeriodicEval:
         items, timing = run_eval(model, self.tokenizer, mine, self.cfg.eval.batch_size,
                                  self.cfg.grpo.max_new_tokens, self.st.device, self.autocast)
         model.train()
+        if self.st.device.type == "cuda":
+            # The eval generates in batches of eval.batch_size (32) and leaves the caching allocator
+            # fragmented; without this the first training step after an eval hit an allocator OOM retry
+            # (runs/fmt0.25_ep1, step 26). Inside the timed region, so it counts as eval time.
+            torch.cuda.empty_cache()
         c = {"correct": sum(i["correct"] for i in items), "exact_match": sum(i["exact_match"] for i in items),
              "format": sum(i["format"] for i in items), "truncated": sum(i["truncated"] for i in items),
              "n": len(items), "generated_tokens": timing["generated_tokens"]}

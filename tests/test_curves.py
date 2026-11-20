@@ -11,12 +11,13 @@ from eval.periodic import wilson_interval
 
 
 def make_run(root, name, world, acc_final, steps=60, step_time=16.0, seed=0, full_n=1319, global_batch=12,
-             max_steps=None, lr=1e-5, start_eval=True, finished=True):
+             max_steps=None, lr=1e-5, start_eval=True, finished=True, ppo_epochs=1, format_reward=0.25):
     """Synthetic run dir. max_steps (default: steps) > steps mimics a run stopped early."""
     rng = random.Random(seed)
     d = root / name
     d.mkdir()
-    cfg = {"grpo": {"batch_size": global_batch // world, "K": 4, "kl_coef": 0.0},
+    cfg = {"grpo": {"batch_size": global_batch // world, "K": 4, "kl_coef": 0.0, "ppo_epochs": ppo_epochs,
+                    "format_reward": format_reward},
            "run": {"max_steps": steps if max_steps is None else max_steps},
            "optim": {"lr": lr, "min_lr": 1e-6, "warmup_frac": 0.1}}
     (d / "config.json").write_text(json.dumps({"world_size": world, "config": cfg}))
@@ -74,6 +75,8 @@ def _no_verdict(line):
     ({"global_batch": 8}, "global batch 8 vs 12"),
     ({"steps": 50}, "steps 50 vs 60"),
     ({"lr": 2e-5}, "lr 2e-05 vs 1e-05"),
+    ({"ppo_epochs": 4}, "ppo_epochs 4 vs 1"),
+    ({"format_reward": 1.0}, "format_reward 1.0 vs 0.25"),
     ({"max_steps": 100}, "last eval at step 60 of 100"),       # interrupted: last eval is intermediate
     ({"finished": False}, "no summary.json"),
 ])

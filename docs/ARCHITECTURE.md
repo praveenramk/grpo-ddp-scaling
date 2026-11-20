@@ -83,6 +83,12 @@ In PPO epoch 0, `lp_new == lp_old` and `ratio == 1`, so the first update is a pl
 - No reference model is loaded, the `ref_logprobs` phase is skipped, and `config.json` records `use_reference: false`.
 - Drift is monitored with `approx_kl_old` (per-update KL to the rollout policy), entropy and clip fraction. Entropy comes from the same per-chunk log-softmax as the old-policy log-probs (no second vocabulary-wide softmax) and is skipped at `profiling.level=minimal`, so the overhead check also measures its cost.
 
+**Study settings (Nov 20, `baseline_g12.yaml`; the table below and §2.5 show the reference values in `base.yaml`):**
+- `ppo_epochs: 1`. The update follows generation directly, so `ratio == 1` and the clip never activates: the update is a plain policy-gradient step with the group-mean baseline. The printed loss is 0 by construction (each group's advantages sum to 0, and with ratio 1 the loss is −mean(A)); the gradient is not, because each response pushes on its own tokens. Watch `grad_norm`, entropy and held-out accuracy instead.
+- `format_reward: 0.25` (reference 1.0; a correct answer is still 2.0).
+- `lr: 2e-6`, cosine to `min_lr: 2e-7`, 300 steps (30 warm-up steps).
+- One update per step means **one gradient all-reduce per step** under DDP (the reference does 4).
+
 ### 2.5 Optimizer, precision, schedule
 
 | Item | Setting | Code |
@@ -229,6 +235,8 @@ Because every rank averages its own per-response losses and DDP averages gradien
 | Sequences per GPU per step | 48 | 24 | 16 | 12 |
 | Global batch | 48 responses | 48 responses | 48 responses | 48 responses |
 | Optimizer steps, LR schedule | same | same | same | same |
+| Micro-batches of 4 per GPU | 12 | 6 | 4 | 3 |
+| Gradient all-reduces per step (`ppo_epochs: 1`) | 0 (no DDP) | 1 | 1 | 1 |
 
 Config: `configs/experiments/baseline_g12.yaml`, the same command on every GPU count. It sets
 `grpo.global_batch_size: 12`; `train.py` derives `grpo.batch_size = 12 / N` (`train.config.per_gpu_batch`)
