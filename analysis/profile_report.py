@@ -34,13 +34,23 @@ def find_traces(run_dir: str, rank: int = 0) -> list[str]:
     return sorted(glob.glob(os.path.join(d, "*.json")) + glob.glob(os.path.join(d, "*.json.gz")))
 
 
-def load_events(path: str) -> list[dict]:
-    """Complete ("X") events of one Chrome trace."""
+def load_trace(path: str) -> tuple[list[dict], list[dict]]:
+    """(complete "X" events, GPU "[memory]" events) of one Chrome trace, read once.
+    Memory events exist when the profiler ran with profile_memory=True; their args carry the allocator's
+    "Total Allocated" / "Total Reserved" bytes after each allocation or free."""
     opener = gzip.open if path.endswith(".gz") else open
     with opener(path, "rt") as f:
         data = json.load(f)
     events = data["traceEvents"] if isinstance(data, dict) else data
-    return [e for e in events if e.get("ph") == "X" and "ts" in e and "dur" in e]
+    xs = [e for e in events if e.get("ph") == "X" and "ts" in e and "dur" in e]
+    mem = [e for e in events if e.get("name") == "[memory]" and "ts" in e and "Total Allocated" in e.get("args", {})
+           and e["args"].get("Device Type", 1) == 1]          # 1 = CUDA (0 = CPU)
+    return xs, mem
+
+
+def load_events(path: str) -> list[dict]:
+    """Complete ("X") events of one Chrome trace."""
+    return load_trace(path)[0]
 
 
 def union_length(intervals: list[tuple[float, float]]) -> float:
@@ -107,9 +117,12 @@ def phase_report(events: list[dict], top: int = 15) -> dict:
             counts[ph] += 1
     for ph, n in counts.items():
         phases[ph]["ranges"] = n
+    # CPU-side step labels only: each ProfilerStep#N also appears once more as a gpu_user_annotation
+    # (its GPU-side span), which would count every profiled step twice and halve all per-step values
     steps = [dict(_window_stats(e["ts"], e["ts"] + e["dur"], gpu, rt), name=e["name"])
              for e in sorted(events, key=lambda e: e["ts"])
-             if e.get("name", "").startswith("ProfilerStep#") and e.get("cat") not in GPU_CATS]
+             if e.get("name", "").startswith("ProfilerStep#")
+             and e.get("cat") not in GPU_CATS | {"gpu_user_annotation"}]
     by_kernel: dict[str, list[float]] = defaultdict(lambda: [0, 0.0])
     for e in gpu.ev:
         if e.get("cat") == "kernel":

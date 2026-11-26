@@ -61,3 +61,8 @@ def test_cli_reads_trace_dir_and_writes_json(tmp_path, capsys):
 def test_format_report_has_whole_step_row():
     text = format_report(phase_report(synthetic_trace()))
     assert "whole step" in text and "ncclKernel_AllReduce_RING" in text
+
+
+def test_gpu_side_step_label_not_counted_twice():
+    ev = synthetic_trace() + [X("ProfilerStep#3", 2, 990, "gpu_user_annotation")]
+    assert len(phase_report(ev)["steps"]) == 1

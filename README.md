@@ -85,6 +85,8 @@ RUN_NAME=base_1gpu sbatch scripts/slurm/train_1gpu.sbatch --config configs/exper
 RUN_NAME=base_2gpu sbatch scripts/slurm/train_2gpu.sbatch --config configs/experiments/baseline_g12.yaml
 # per-phase GPU busy time, kernels, launches, syncs and NCCL time from a profiling.level=full run
 $ENV/bin/python -m analysis.profile_report runs/prof_1gpu [--rank 1]
+# the same trace as 4 PNG figures (busy vs idle, kernel types, kernel durations, step timeline + memory)
+$ENV/bin/python -m analysis.profile_plots runs/prof_1gpu [--rank 1] [--out docs/figures]
 # GPU memory breakdown: exact persistent state, per-phase in-use/peak/reserved, estimated KV cache / logits
 $ENV/bin/python -m analysis.memory_report runs/<run>
 # curves (PNG + CSV) and the accuracy-parity check across runs (the first run is the reference)

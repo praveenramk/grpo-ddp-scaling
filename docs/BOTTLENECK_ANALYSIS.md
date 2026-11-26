@@ -39,6 +39,7 @@ Last updated: Nov 26, 2026.
 **Tools:**
 - `analysis/compare_runs.py`: side-by-side summaries, speedup and efficiency.
 - `analysis/profile_report.py`: per-phase GPU busy time, kernels, launches, syncs and NCCL time from a trace.
+- `analysis/profile_plots.py`: the profiler figures in §3 and §5 (four PNGs per trace).
 - `analysis/memory_report.py`: memory breakdown.
 - `analysis/curves.py`: accuracy curves and the parity check.
 
@@ -120,6 +121,20 @@ Last updated: Nov 26, 2026.
 - **H2 🔍 The attention kernel is a poor fit for one-token-at-a-time decoding.** It takes 228 µs per call (averaged with the update's larger calls). A different scaled-dot-product-attention backend during generation only might be cheaper. Results are the same up to floating-point rounding.
 - **H3 Top-p sampling over the full 152k vocabulary,** with a sort plus several full-vocabulary elementwise ops every token step. This is part of the algorithm (top_p 0.9, top_k 0), so it stays. It is reported as a fixed cost.
 
+**Profiler figures** (`prof_1gpu`, rank 0, one profiled step; regenerate with the commands in §7):
+
+![GPU busy vs idle per phase](figures/prof_1gpu_rank0_gpu_busy_by_phase.png)
+*Per step: the GPU-busy part of each phase vs time the GPU waits. Under the profiler, rollout shows 56% busy because the profiler slows the CPU side; in timing runs it is ~90%. old_logprobs and update are 94–95% busy.*
+
+![GPU time by kernel type](figures/prof_1gpu_rank0_kernel_time_by_type.png)
+*Per step: GPU kernel time per phase, split by kernel type. In rollout, the actual matrix math (GEMM) is a minority; casts (H1), attention (H2) and sampling work (H3) take most of it.*
+
+![Kernel durations per phase](figures/prof_1gpu_rank0_kernel_durations.png)
+*Kernel duration distribution: rollout runs ~372k mostly tiny kernels per step (~20 µs); the update runs fewer, larger ones (~47 µs).*
+
+![One training step on the GPU](figures/prof_1gpu_rank0_step_timeline.png)
+*One step over time. Top: GPU busy % with the phases marked. Bottom: allocated vs reserved memory, showing the fragmentation gap (B3) and the update's activation peak.*
+
 ### U1 `old_logprobs` is redundant
 - **What it is.** 0.94 s per step: a no-grad forward over 48 × ~537 positions, 95% GPU busy.
 - **Why it's redundant.** With 1 update per batch, the update's own forward computes the same log-probs; the ratio is exactly 1. The pass exists because the reference does 4 epochs.
@@ -180,6 +195,10 @@ Last updated: Nov 26, 2026.
 - **S3. Amdahl's law.** Generation (~70% of a 1-GPU step) doesn't scale, so the best possible at 2 GPUs is about 1/(0.70 + 0.30/2) ≈ 1.18×. We measured slightly better (1.26×) because generation did shrink a little.
 - **Prediction for 4 GPUs (strong):** ~7.4 s + 3.5/4 + ~0.4 s ≈ 8.7 s per step, so ~1.3× and ~33% efficiency.
 - **Weak scaling works** because each GPU keeps a full 48-sequence batch. Generation's fixed per-token cost is shared over twice the prompts.
+- **Profiler figures at 2 GPUs** (`prof_2gpu`, ranks 0 and 1): compare the two step timelines to see where the faster rank waits.
+
+  ![2 GPUs, rank 0](figures/prof_2gpu_rank0_step_timeline.png)
+  ![2 GPUs, rank 1](figures/prof_2gpu_rank1_step_timeline.png)
 - **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. It will be measured with `profile_report` on `prof_2gpu` (NCCL time) and the all-reduce benchmark.
 
 ---
@@ -216,8 +235,15 @@ Model, with G = generation (doesn't scale) and U = the rest (scales):
 
 ## 7. Known tool issues
 
-- **`analysis/profile_report.py` counts each profiled step twice** (the CPU-side and GPU-side step labels), so its per-step *absolute* values are half the real ones. Ratios (busy %, µs per kernel) are correct. The numbers in this document are corrected (×2). A one-line fix is pending approval.
+- ✅ **`analysis/profile_report.py` counted each profiled step twice** (the CPU-side and GPU-side step labels), which halved its per-step *absolute* values; ratios were correct. Fixed Nov 26 with a test. The numbers in this document were already corrected (×2), and re-running the report now gives them directly.
 - **Large traces are slow to read:** an 8-step trace holds millions of events, and `json.load` needs minutes and ~5–10× the file size in RAM. Run it on a compute node (`srun -p short --mem=32G ...`). The report is saved to `profile_report_rank<r>.json`, so it only runs once.
+- **Regenerating the figures** (one trace load per command; writes the PNGs straight into `docs/figures/`):
+  ```bash
+  srun -p short --cpus-per-task=2 --mem=32G --time=00:45:00 bash -c '
+    $ENV/bin/python -m analysis.profile_plots runs/prof_1gpu --out docs/figures &&
+    $ENV/bin/python -m analysis.profile_plots runs/prof_2gpu --out docs/figures &&
+    $ENV/bin/python -m analysis.profile_plots runs/prof_2gpu --rank 1 --out docs/figures'
+  ```
 
 ---
 
