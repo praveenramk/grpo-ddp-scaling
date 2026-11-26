@@ -100,6 +100,9 @@ def test_time_accounting_shares_and_residual():
     assert verdicts(s, fp16=True)[-1][0] is True                 # 1.5% < 2%
     bad = [dict(r, t_iter=11.0) for r in acc]
     assert verdicts(summarize([rec(i) for i in range(4)], "x", 2, 4, 32.0, accounting=bad), True)[-1][0] is False
+    prof = dict(summarize([rec(i) for i in range(4)], "x", 2, 4, 32.0, accounting=bad), profiling_level="full")
+    ok, text = verdicts(prof, True)[-1]
+    assert ok and "expected at profiling.level=full" in text        # the profiler runs between steps
 
 
 def test_minimal_records_summarize_without_phase_keys():

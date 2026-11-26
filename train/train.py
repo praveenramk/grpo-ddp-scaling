@@ -29,7 +29,7 @@ from data.samplers import infinite_batches, make_sampler
 from eval.periodic import PeriodicEval, steps_to_run
 from profiling.logger import (RunLogger, collect_env, default_run_name, print_summary, step_line,
                               summarize)
-from profiling.memory import MemorySnapshot
+from profiling.memory import MemorySnapshot, model_arch, model_memory_gb
 from profiling.profiler import make_profiler, write_profiler_outputs
 from profiling.resources import ResourceSampler
 from profiling.timers import sync
@@ -145,6 +145,10 @@ def main(argv=None):
     try:
         env = collect_env(st, cfg, policy_core, tokenizer, dataset.source, len(dataset), eos_ids)
         env["use_reference"] = ref_model is not None
+        try:                                    # for the memory breakdown (analysis/memory_report.py)
+            env["model_arch"] = model_arch(policy_core.config)
+        except AttributeError:                  # tiny CPU test models have no HF config
+            env["model_arch"] = None
         log.write_config(run_name, to_dict(cfg), env)
         if st.master:
             g = cfg.grpo
@@ -243,6 +247,8 @@ def main(argv=None):
                                "t_ckpt": t_ckpt, "t_eval": t_eval, "t_iter": t_iter})
             prev = (t_log, t_ckpt, t_iter)
             if step == 0:
+                # exact persistent memory, once AdamW's state exists (after the first optimizer step)
+                memory_static = model_memory_gb(policy_core, optimizer, ref_model, ddp=st.use_ddp)
                 first = {"startup_total_s": startup_total, "stages_s": startup.stages,
                          "first_step_s": local["t_step"], "first_iteration_s": t_iter,
                          "rank": st.rank, "world_size": st.world_size}
@@ -269,6 +275,7 @@ def main(argv=None):
                 t_final = time.perf_counter() - t0
             summary = summarize(records, run_name, cfg.run.summary_skip, cfg.grpo.ppo_epochs, env["gpu_mem_gb"],
                                 accounting=accounting)
+            summary.update(memory_static_gb=memory_static, model_arch=env.get("model_arch"))
             summary.update(profiling_level=cfg.profiling.level, startup_total_s=startup_total,
                            final_checkpoint_s=t_final, train_time_s=train_time_s,
                            eval_time_s=eval_total + final_eval_s, prompts_seen=n_run * prompts_per_step,

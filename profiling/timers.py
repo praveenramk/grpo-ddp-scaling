@@ -5,6 +5,10 @@
         ...
 times[name] accumulates seconds over repeated entries; mems[name] keeps the max GB.
 
+- bases / reserved (optional dicts): memory already allocated when the phase starts (persistent state
+  plus tensors carried over from earlier phases) and the allocator's peak *reserved* memory during the
+  phase. peak - base = the phase's own transient memory; reserved - peak = cached but unused (fragmentation).
+  Both are host-side allocator counters: no extra GPU synchronization.
 - mems=None makes a sub-timer: it times a part of an enclosing phase and does NOT reset the
   peak-memory counter (that would corrupt the enclosing phase's peak).
 - enabled=False (profiling.level=minimal) records nothing and adds no synchronization.
@@ -23,8 +27,10 @@ def sync(device: torch.device) -> None:
 
 
 class PhaseTimer:
-    def __init__(self, name: str, times: dict, mems: dict | None, device: torch.device, enabled: bool = True):
+    def __init__(self, name: str, times: dict, mems: dict | None, device: torch.device, enabled: bool = True,
+                 bases: dict | None = None, reserved: dict | None = None):
         self.name, self.times, self.mems, self.device, self.enabled = name, times, mems, device, enabled
+        self.bases, self.reserved = bases, reserved
 
     def __enter__(self):
         if not self.enabled:
@@ -32,6 +38,9 @@ class PhaseTimer:
         sync(self.device)
         if self.mems is not None and self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
+        if self.bases is not None:
+            base = torch.cuda.memory_allocated(self.device) / 1e9 if self.device.type == "cuda" else 0.0
+            self.bases[self.name] = max(self.bases.get(self.name, 0.0), base)
         self.t0 = time.perf_counter()
         return self
 
@@ -43,6 +52,9 @@ class PhaseTimer:
         if self.mems is not None:
             mem = torch.cuda.max_memory_allocated(self.device) / 1e9 if self.device.type == "cuda" else 0.0
             self.mems[self.name] = max(self.mems.get(self.name, 0.0), mem)
+        if self.reserved is not None:
+            res = torch.cuda.max_memory_reserved(self.device) / 1e9 if self.device.type == "cuda" else 0.0
+            self.reserved[self.name] = max(self.reserved.get(self.name, 0.0), res)
         return False
 
 

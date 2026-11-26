@@ -200,3 +200,27 @@ def test_format_weight_zero_and_one_epoch(tmp_path, monkeypatch):
         assert 0.0 <= m["format"] <= 1.0
         assert m["clip_frac"] == 0.0 and abs(m["ratio_mean"] - 1.0) < 1e-4
     assert summary["total_updates"] == 3
+
+
+def test_decode_step_metrics(tmp_path, monkeypatch):
+    """decode_steps_max = generated width (every row runs until the longest response ends);
+    ms_per_decode_step * decode steps = rollout time; pad_efficiency = mean length / decode steps."""
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "run.log=essential", steps=3, name="dec")
+    for m in metrics:
+        assert 1 <= m["decode_steps_max"] <= 6                       # grpo.max_new_tokens=6 in run_main
+        assert m["ms_per_decode_step"] * m["decode_steps_max"] / 1000 == pytest.approx(m["t_rollout"], rel=1e-6)
+        assert m["pad_efficiency"] <= m["resp_len_mean"] / m["decode_steps_max"] + 1e-9
+    assert summary["decode_steps"] > 0 and summary["ms_per_decode_step"] > 0
+
+
+def test_memory_breakdown_end_to_end(tmp_path, monkeypatch, capsys):
+    """The summary carries the exact persistent state (weights, AdamW state after step 1) and the
+    per-phase memory dicts; analysis.memory_report reads the run directory."""
+    from analysis.memory_report import main as memory_main
+    run, metrics, summary = run_main(tmp_path, monkeypatch, steps=3, name="mem")
+    st = summary["memory_static_gb"]
+    assert st["weights"] > 0 and st["optimizer"] >= 2 * st["grads"] > 0 and st["ddp_buckets"] == 0.0
+    assert set(summary["mem_base_by_phase_gb"]) >= {"rollout", "update"}
+    assert "mem_reserved_update" in metrics[-1] and metrics[-1]["seq_len_max"] >= metrics[-1]["decode_steps_max"]
+    memory_main([str(run)])
+    assert "AdamW state" in capsys.readouterr().out

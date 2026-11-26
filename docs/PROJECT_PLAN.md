@@ -428,6 +428,21 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 > - **P2 and P3 become follow-ups.**
 > - **Config and progress:** `configs/experiments/baseline_g12.yaml` holds the baseline settings, and the progress rows live in `docs/TASKS.csv` (block B1).
 
+> **Revision, November 23.** Two more weeks before the presentations, used for an observe → optimize study (block B2 in `docs/TASKS.csv`):
+>
+> 1. **Nov 23–25, observe (1 GPU):** profiler traces read with `analysis/profile_report.py` (GPU busy share, kernels, launches and syncs per phase), plus the new generation metrics `decode_steps_max`, `ms_per_decode_step` and `pad_efficiency`.
+> 2. **Nov 26–29, optimize (1 GPU):** 3–4 time-boxed attempts, each with a CPU equivalence test and a 50-step timing run against the baseline's steps 3–50. Failed attempts are reported too.
+> 3. **Nov 30 – Dec 1, final runs** with the kept optimizations: 1 GPU, 2 GPUs strong and weak, and 3–4 GPUs if `multigpu` is approved.
+> 4. **Code freeze moves from Nov 24 to Dec 1.** Then plots and report (Dec 2–4), slides (Dec 5–7).
+>
+> The "before" results are final and are not re-collected: `fmt0.25_ep1`, `base_1gpu_s43`, `base_2gpu`, `weak_2gpu`, `prof_1gpu`, `prof_2gpu`.
+>
+> **What the project showcases:** (1) the unoptimized pipeline on 1 GPU and its measured bottlenecks; (2) the optimized pipeline on 1 GPU, before vs after per optimization; (3) the impact on 2–4 GPUs: speedup and efficiency curves for both pipelines.
+>
+> Two rules keep the comparison clean:
+> - **Optimizations are config flags that default to off,** so one code version runs both pipelines. `configs/experiments/baseline_g12.yaml` is the unoptimized pipeline. `configs/experiments/optimized_g12.yaml` (added with the first kept optimization) is the baseline plus the flags.
+> - **Optimizations change how the step runs, never what it computes.** Each one comes with a CPU equivalence test, and both pipelines must land inside the same accuracy band.
+
 | Date | Milestone | Done when |
 |---|---|---|
 | Wed Nov 11 | Repo scaffold, `configs/`, `data/` modules, pure functions (`rewards`, `advantages`, `loss`, `schedule`, masks) | `pytest tests -q` passes on the login node |

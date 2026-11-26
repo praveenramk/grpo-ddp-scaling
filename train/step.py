@@ -85,10 +85,11 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
     autocast = ctx.autocast
     timed = cfg.profiling.level != "minimal"     # minimal: no per-phase syncs, only t_step
     times, mems, sub = {}, {}, {}
+    mem_base, mem_res = {}, {}                    # per phase: allocated at entry, allocator reserved peak
     pin = cfg.data.pin_memory and dev.type == "cuda"
 
     def phase(name):
-        return _Phase(name, times, mems, dev, timed)
+        return _Phase(name, times, mems, dev, timed, bases=mem_base, reserved=mem_res)
 
     def subphase(name):
         return PhaseTimer(name, sub, None, dev, enabled=timed)
@@ -252,12 +253,22 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
     }
     if entropy is not None:
         local["pol_entropy_sum"] = (entropy * valid_flat).sum().item()
+    # generation cost per token step: generate() runs one forward pass per generated column for ALL rows
+    # until the longest response ends, so decode steps = generated width, not the mean response length
+    # (pad_efficiency = mean length / decode steps). Computed here, after t_step: no sync inside timers.
+    decode_steps = resp_mask.shape[1]
+    local["decode_steps_max"] = float(decode_steps)          # *_max: the slowest rank sets the pace
+    local["seq_len_max"] = float(gens.shape[1])               # prompt (padded) + generated width
+    if timed:
+        local["ms_per_decode_step"] = 1000.0 * times["rollout"] / max(decode_steps, 1)
     if timed:
         local.update({
             "t_other": t_step - sum(times.values()),   # per rank, before reduction; sub-phases excluded
             **{f"t_{k}": v for k, v in times.items()},
             **{f"t_{k}": v for k, v in sub.items()},
             **{f"mem_{k}": v for k, v in mems.items()},
+            **{f"mem_base_{k}": v for k, v in mem_base.items()},
+            **{f"mem_reserved_{k}": v for k, v in mem_res.items()},
             "mem_peak": max(mems.values()),
         })
     sample = {"step": step, "gold": golds[0], "pred": preds[0], "format": fmt[0],
@@ -268,8 +279,8 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
 class _Phase:
     """PhaseTimer + torch.profiler label in one context manager."""
 
-    def __init__(self, name, times, mems, device, enabled=True):
-        self.timer = PhaseTimer(name, times, mems, device, enabled=enabled)
+    def __init__(self, name, times, mems, device, enabled=True, bases=None, reserved=None):
+        self.timer = PhaseTimer(name, times, mems, device, enabled=enabled, bases=bases, reserved=reserved)
         self.label = record_function(f"grpo/{name}")
 
     def __enter__(self):

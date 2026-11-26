@@ -81,7 +81,7 @@ ESSENTIAL_KEYS = frozenset(
      "loss", "pg_loss", "kl_loss", "grad_norm", "scale", "skipped_updates",
      "reward", "format", "correct", "zero_adv_frac",
      "entropy", "approx_kl_old", "clip_frac", "kl_ref",
-     "resp_len_mean", "truncated_frac",
+     "resp_len_mean", "truncated_frac", "pad_efficiency", "decode_steps_max", "ms_per_decode_step",
      "t_step", "t_data", "t_log_prev", "t_ckpt_prev", "t_iter_prev",
      "rollout_tok_per_s", "train_tok_per_s", "rollout_tokens", "train_tokens", "rollout_imbalance",
      "mem_peak"] + [f"t_{p}" for p in PHASE_NAMES])
@@ -267,6 +267,11 @@ def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs:
         "async_ceiling": async_ceiling(step_time, _mean(rs, "t_rollout")),
         "peak_mem_gb": max(mem_peaks) if mem_peaks else float("nan"), "gpu_mem_gb": gpu_mem_gb,
         "peak_mem_by_phase_gb": {p: max(r.get(f"mem_{p}", 0.0) for r in records) for p in PHASE_NAMES[:-1]},
+        # allocated when the phase starts, and the allocator's reserved peak (same records, max over steps)
+        "mem_base_by_phase_gb": {p: max(r.get(f"mem_base_{p}", 0.0) for r in records) for p in PHASE_NAMES[:-1]},
+        "mem_reserved_by_phase_gb": {p: max(r.get(f"mem_reserved_{p}", 0.0) for r in records)
+                                     for p in PHASE_NAMES[:-1]},
+        "seq_len": _mean(rs, "seq_len_max"),
         "skipped_updates": int(sum(r["skipped_updates"] for r in records)),
         "total_updates": len(records) * ppo_epochs,
         "final_scale": records[-1]["scale"],
@@ -276,6 +281,7 @@ def summarize(records: list[dict], run_name: str, summary_skip: int, ppo_epochs:
         "correct_first5": _mean(head, "correct"), "correct_last5": _mean(tail, "correct"),
         "zero_adv_frac": _mean(rs, "zero_adv_frac"), "truncated_frac": _mean(rs, "truncated_frac"),
         "resp_len_mean": _mean(rs, "resp_len_mean"), "pad_efficiency": _mean(rs, "pad_efficiency"),
+        "decode_steps": _mean(rs, "decode_steps_max"), "ms_per_decode_step": _mean(rs, "ms_per_decode_step"),
         "cpu_util_main": _mean(rs, "cpu_util_main"), "cpu_util_workers": _mean(rs, "cpu_util_workers"),
         "host_rss_gb_max": max([r["host_rss_gb_max"] for r in records if "host_rss_gb_max" in r],
                                default=float("nan")),
@@ -303,11 +309,39 @@ def verdicts(summary: dict, fp16: bool) -> list[tuple[bool, str]]:
          f"correctness may stay flat in 20 steps)"),
     ]
     acc = s.get("time_accounting")
-    if acc and math.isfinite(acc["residual_frac"]):
+    if acc and math.isfinite(acc["residual_frac"]) and s.get("profiling_level") == "full":
+        # the torch profiler collects and exports its trace between steps, outside every timer
+        # (prof_1gpu: 47%, prof_2gpu: 59%); level=full runs are for traces, never for timing
+        out.append((True, f"unaccounted time {100 * acc['residual_frac']:.1f}% of each iteration "
+                          f"(expected at profiling.level=full: trace collection; not a timing run)"))
+    elif acc and math.isfinite(acc["residual_frac"]):
         out.append((abs(acc["residual_frac"]) < RESIDUAL_TOL,
                      f"unaccounted time {100 * acc['residual_frac']:.1f}% of each iteration "
                      f"(limit {100 * RESIDUAL_TOL:.0f}%)"))
     return out
+
+
+def memory_line(s: dict) -> str | None:
+    """One-line memory breakdown: exact persistent state, the largest transient phase, allocator slack."""
+    st = s.get("memory_static_gb")
+    peaks = s.get("peak_mem_by_phase_gb") or {}
+    if not st or not peaks or not any(peaks.values()):
+        return None
+    phase = max(peaks, key=peaks.get)
+    base = (s.get("mem_base_by_phase_gb") or {}).get(phase, 0.0)
+    res = max((s.get("mem_reserved_by_phase_gb") or {}).values(), default=0.0)
+    parts = [f"weights {st['weights']:.1f}", f"AdamW {st['optimizer']:.1f}"]
+    if st.get("reference"):
+        parts.append(f"reference {st['reference']:.1f}")
+    if st.get("ddp_buckets"):
+        parts.append(f"DDP buckets ~{st['ddp_buckets']:.1f}")
+    gpu = s.get("gpu_mem_gb")
+    tail = f" of {gpu:.0f} GB ({100 * peaks[phase] / gpu:.0f}%)" if gpu else ""
+    return (f"memory (GB): persistent {st['persistent']:.1f} ({', '.join(parts)}) | peak {peaks[phase]:.1f} in "
+            f"{phase}{tail}: {base:.1f} in use at start + {peaks[phase] - base:.1f} transient "
+            + (f"(grads {st['grads']:.1f} + activations/logits) " if phase == "update" else "")
+            + f"| allocator reserved {res:.1f} "
+            f"(cached, unused {max(res - peaks[phase], 0):.1f})")
 
 
 def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
@@ -324,6 +358,13 @@ def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
         print("time by phase: " + ", ".join(f"{p} {100 * s['phase_frac'][p]:.0f}%" for p in timed_phases))
         print("peak memory by phase (GB): " +
               ", ".join(f"{p} {v:.1f}" for p, v in s["peak_mem_by_phase_gb"].items() if p in timed_phases))
+        line = memory_line(s)
+        if line:
+            print(line)
+    if math.isfinite(s.get("ms_per_decode_step", float("nan"))):
+        print(f"generation: {s['decode_steps']:.0f} decode steps per rollout x {s['ms_per_decode_step']:.1f} ms | "
+              f"mean response {s['resp_len_mean']:.0f} tokens -> slot efficiency {100 * s['pad_efficiency']:.0f}% "
+              f"(the longest response sets the number of steps)")
     acc = s.get("time_accounting")
     if acc:
         line = (f"per iteration {acc['iteration_s']:.2f}s: " +
