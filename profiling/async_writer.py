@@ -17,6 +17,10 @@ _STOP = object()
 
 
 class AsyncWriter:
+    """One daemon thread that owns all run-log files. Writes, callables and console lines run in
+    the order they were queued. An error on the writer thread is re-raised by the next drain() or
+    close(), so logging failures are not silent."""
+
     def __init__(self, flush_secs: float = 10.0):
         self.flush_secs = flush_secs
         self._q: queue.Queue = queue.Queue()
@@ -36,6 +40,7 @@ class AsyncWriter:
         self._q.put(("c", fn, None))
 
     def console(self, line: str) -> None:
+        """Print a line to stdout from the writer thread (keeps it ordered with the file writes)."""
         self._q.put(("p", line, None))
 
     def drain(self) -> None:
@@ -48,6 +53,7 @@ class AsyncWriter:
         self._raise()
 
     def close(self) -> None:
+        """Flush and close all files, stop the thread, re-raise a writer error (idempotent)."""
         if self._closed:
             return
         self._closed = True

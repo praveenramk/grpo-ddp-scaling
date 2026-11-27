@@ -13,6 +13,11 @@ times[name] accumulates seconds over repeated entries; mems[name] keeps the max 
   peak-memory counter (that would corrupt the enclosing phase's peak).
 - enabled=False (profiling.level=minimal) records nothing and adds no synchronization.
 - On CPU, synchronization and memory stats are skipped (memory is recorded as 0).
+
+Why synchronize: CUDA kernels run asynchronously, so a host clock alone measures how long the CPU
+took to queue work. The entry sync makes sure earlier phases' kernels are not billed to this phase;
+the exit sync makes sure this phase's kernels are. The cost is that the CPU cannot run ahead into
+the next phase; analysis/overhead.py measures it (level minimal vs standard).
 """
 from __future__ import annotations
 
@@ -22,11 +27,14 @@ import torch
 
 
 def sync(device: torch.device) -> None:
+    """Wait for all queued work on `device` (no-op on CPU)."""
     if device.type == "cuda":
         torch.cuda.synchronize(device)
 
 
 class PhaseTimer:
+    """Synchronized timer (+ peak memory) for one named phase; see the module docstring."""
+
     def __init__(self, name: str, times: dict, mems: dict | None, device: torch.device, enabled: bool = True,
                  bases: dict | None = None, reserved: dict | None = None):
         self.name, self.times, self.mems, self.device, self.enabled = name, times, mems, device, enabled

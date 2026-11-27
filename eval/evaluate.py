@@ -63,6 +63,7 @@ def grade(responses: list[str], golds: list[str]) -> list[dict]:
 
 
 def summarize(items: list[dict]) -> dict:
+    """Accuracy, exact match, format, empty-prediction and truncation rates over graded items."""
     n = len(items)
     return {"n": n,
             "accuracy": sum(i["correct"] for i in items) / n if n else float("nan"),
@@ -73,6 +74,7 @@ def summarize(items: list[dict]) -> dict:
 
 
 def default_out_dir(checkpoint: str, out_root: str = "runs") -> str:
+    """<checkpoint>/eval for a local checkpoint; runs/eval_<model name>_<timestamp> for a hub name."""
     if os.path.isdir(checkpoint):
         return os.path.join(checkpoint, "eval")
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", checkpoint)
@@ -96,7 +98,10 @@ def greedy_config(model, eos_ids: list[int], pad_id: int, max_new_tokens: int):
 def run_eval(model, tokenizer, problems: list[tuple[str, str]], batch_size: int, max_new_tokens: int,
              device: torch.device, autocast=None, gen_opts=None) -> tuple[list[dict], dict]:
     """problems = [(question, gold)]. Returns (items in the original order, timing dict).
-    gen_opts: train.rollout.GenOptions (O2/O3 generation options), default off."""
+    gen_opts: train.rollout.GenOptions (O2/O3 generation options), default off.
+
+    Prompts are batched by length to reduce padding. Each batch's time (tokenize, generate,
+    decode) is measured between two CUDA synchronizations; grading on the CPU is not timed."""
     from contextlib import nullcontext
     autocast = autocast or nullcontext
     gen_opts = gen_opts or GenOptions()
@@ -145,6 +150,7 @@ def run_eval(model, tokenizer, problems: list[tuple[str, str]], batch_size: int,
 # Entry point
 # --------------------------------------------------------------------------
 def load_gsm8k(limit: int) -> list[tuple[str, str]]:
+    """GSM8K test set as (question, gold answer); the first `limit` problems (0 = all 1,319)."""
     from datasets import load_dataset
     ds = load_dataset(*GSM8K, split="test")
     rows = [(r["question"], gsm8k_gold(r["answer"])) for r in ds]
@@ -152,6 +158,8 @@ def load_gsm8k(limit: int) -> list[tuple[str, str]]:
 
 
 def load_model(checkpoint: str, fp16: bool, device: torch.device):
+    """Model and left-padded tokenizer for standalone evaluation. Weights are loaded in fp16 in fp16
+    mode (no optimizer, so no fp32 master copy is needed); in-training evaluation uses the fp32 policy."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     tokenizer.padding_side = "left"

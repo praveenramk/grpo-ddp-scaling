@@ -2,6 +2,12 @@
 scalars (runs/<run>/tb) and console lines.
 
 Only rank 0 writes. `summarize`, `verdicts` and `tb_tag` are pure (CPU-testable).
+
+The last stage of each training iteration. The metrics it receives are already reduced across
+ranks (train/distributed.py::reduce_metrics), so one line describes the whole step on every GPU
+count. All per-step I/O is queued to a background thread (profiling/async_writer.py): on Explorer's
+NFS storage, synchronous logging once took 82% of each iteration (docs/BOTTLENECK_ANALYSIS.md B1).
+summary.json is built from the in-memory records, so it is complete even with run.log=essential.
 """
 from __future__ import annotations
 
@@ -33,6 +39,7 @@ TB_GROUPS = [
 
 
 def tb_tag(key: str) -> str:
+    """TensorBoard tag "<group>/<key>" from the first TB_GROUPS prefix match (else "other/<key>")."""
     for group, prefixes in TB_GROUPS:
         if key.startswith(prefixes):
             return f"{group}/{key}"
@@ -43,6 +50,7 @@ PRINT_PHASES = [("roll", "rollout"), ("old", "old_logprobs"), ("ref", "ref_logpr
 
 
 def default_run_name(cfg, world_size: int) -> str:
+    """run.run_name, or <precision>_<N>gpu_<timestamp>. Rank 0's value is broadcast to all ranks."""
     return cfg.run.run_name or f"{cfg.precision.mode}_{world_size}gpu_{datetime.now():%Y%m%d_%H%M%S}"
 
 
@@ -201,6 +209,8 @@ def step_line_lean(m: dict, max_steps: int) -> str:
 
 
 def step_line(m: dict, max_steps: int, lean: bool = False) -> str:
+    """Console line for one reduced step: training signals, step time and, when phases were timed,
+    each phase's share of the step (shares can sum past 100% on several GPUs: each is the max over ranks)."""
     if lean:
         return step_line_lean(m, max_steps)
     head = (f"step {m['step'] + 1:3d}/{max_steps} | reward {m['reward']:.2f} fmt {m['format']:.2f} "
@@ -220,6 +230,7 @@ def step_line(m: dict, max_steps: int, lean: bool = False) -> str:
 
 
 def _mean(recs: list[dict], k: str) -> float:
+    """Mean of key k over the records that have it, NaN values skipped; NaN if none."""
     vals = [r[k] for r in recs if k in r and not (isinstance(r[k], float) and math.isnan(r[k]))]
     return sum(vals) / len(vals) if vals else float("nan")
 
@@ -345,6 +356,7 @@ def memory_line(s: dict) -> str | None:
 
 
 def print_summary(summary: dict, fp16: bool, run_dir: str) -> None:
+    """End-of-run console report: timing, memory, generation, time accounting, quality, smoke test."""
     s = summary
     phases_timed = math.isfinite(s["phase_time_s"]["rollout"])    # False at profiling.level=minimal
     print("\n================ summary ================")

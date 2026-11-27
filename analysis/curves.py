@@ -41,6 +41,7 @@ def _jsonl(path: str) -> list[dict]:
 
 
 def load_run(run_dir: str) -> dict:
+    """config, summary, metrics and eval curve of one run; global_batch = per-GPU batch x world size."""
     run_dir = run_dir.rstrip("/")
     with open(os.path.join(run_dir, "config.json")) as f:
         cfg = json.load(f)
@@ -59,6 +60,7 @@ def load_run(run_dir: str) -> dict:
 
 
 def rolling_mean(values: list[float], window: int) -> list[float]:
+    """Trailing mean over the last `window` values (shorter at the start); same length as values."""
     out, acc = [], []
     for v in values:
         acc.append(v)
@@ -190,6 +192,7 @@ def summary_rows(runs: list[dict]) -> list[dict]:
 # Plotting
 # ---------------------------------------------------------------------------------------------
 def _style(ax, title: str, xlabel: str, ylabel: str | None = None):
+    """Shared axis style (also used by analysis/profile_plots.py)."""
     ax.set_facecolor(SURFACE)
     ax.set_title(title, loc="left", color=TEXT, fontsize=11, pad=8)
     ax.set_xlabel(xlabel, color=TEXT_2, fontsize=9)

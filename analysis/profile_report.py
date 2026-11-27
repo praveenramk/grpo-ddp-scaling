@@ -11,8 +11,12 @@ every `grpo/<phase>` range (the record_function labels in train/step.py) and for
             "all sequences finished?" check in transformers' generate)
 - nccl:     GPU time in NCCL kernels (communication)
 
-Valid because PhaseTimer synchronizes before each range closes (train/step.py::_Phase), so every kernel
-of a phase finishes inside its own range. Writes profile_report_rank<r>.json next to the trace.
+Each range opens right after PhaseTimer's entry synchronize, so no earlier phase's kernels run inside it.
+It closes just before the exit synchronize (train/step.py::_Phase): kernels still queued at that moment
+(at most a short tail, bounded by the CUDA launch queue) finish just outside the range and are not
+counted for the phase. The update ends with host syncs of its own (.item() after the last epoch), so it
+has no such tail.
+Writes profile_report_rank<r>.json next to the trace.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ SYNC_NAMES = {"cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchr
 
 
 def find_traces(run_dir: str, rank: int = 0) -> list[str]:
+    """Chrome trace files (.json or .json.gz) written for one rank, sorted by name."""
     d = os.path.join(run_dir, "profiler", f"rank{rank}")
     return sorted(glob.glob(os.path.join(d, "*.json")) + glob.glob(os.path.join(d, "*.json.gz")))
 
@@ -83,6 +88,8 @@ class _Index:
 
 
 def _window_stats(t0: float, t1: float, gpu: _Index, rt: _Index) -> dict:
+    """Wall, GPU-busy (interval union), kernel and NCCL time (us), launches and syncs in [t0, t1).
+    GPU events that straddle the window are clipped to it."""
     ks = gpu.overlapping(t0, t1)
     clipped = [(max(e["ts"], t0), min(e["ts"] + e["dur"], t1)) for e in ks]
     kernels = [e for e in ks if e.get("cat") == "kernel"]

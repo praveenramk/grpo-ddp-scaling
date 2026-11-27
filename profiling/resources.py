@@ -16,6 +16,8 @@ except ImportError:  # psutil is in requirements.txt; degrade gracefully if an e
 
 
 class ResourceSampler:
+    """psutil sampler for this process and its DataLoader workers; one sample() per step."""
+
     def __init__(self):
         self.enabled = psutil is not None
         if not self.enabled:

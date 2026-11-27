@@ -1,5 +1,9 @@
 """CPU data pipeline: OpenMathInstruct-2 -> dedupe -> filter -> verify answers -> parquet + stats.
 
+Runs once, before training, and writes the parquet that data.dataset reads. Answers are kept only
+if the training grader can parse them (verifiable), so no prompt has a gold answer that can never
+earn the correctness reward. Verification is parallelized over a multiprocessing Pool.
+
 Run on a CPU node (short partition):
     export HF_HOME=/scratch/$USER/hf_cache
     $ENV/bin/python -m data.prepare --split train_5M --sources gsm8k_level
@@ -44,6 +48,7 @@ def filter_rows(df, sources: str, max_problem_chars: int):
 
 
 def source_stats(df) -> dict:
+    """Per problem_source: row count and the fraction of answers the grader can verify."""
     g = df.groupby("problem_source")["verifiable"].agg(["size", "mean"])
     return {src: {"count": int(r["size"]), "verifiable_rate": float(r["mean"])} for src, r in g.iterrows()}
 

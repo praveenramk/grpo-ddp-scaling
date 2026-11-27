@@ -1,6 +1,16 @@
 """Process-group setup, DDP wrapping, comm hooks and the once-per-step metric reduction.
 
 Works with plain `python -m ...` (no RANK env var: no process group, no DDP) and with torchrun.
+
+Data parallelism only: every rank holds a full copy of the policy and its own optimizer, and the
+model is never split. Communication in a run (docs/ARCHITECTURE.md §6):
+- once, at wrap_ddp: DDP broadcasts rank 0's parameters (~2 GB) so all replicas start identical;
+- each PPO epoch: DDP's bucketed gradient all-reduce, overlapped with the backward pass;
+- once per step, after the step timer: reduce_metrics (two small float64 all-reduces);
+- at the end: a barrier in teardown.
+The single-GPU run (python -m) has no process group and no DDP wrapper, so it is the true T_1
+baseline for speedup; parallel.force_ddp=true under torchrun --nproc_per_node=1 measures the
+wrapper's own cost.
 """
 from __future__ import annotations
 
@@ -18,6 +28,8 @@ SUM_PREFIXES = ("pol_",)   # raw policy-stat sums (train.loss.stats_to_local), n
 
 @dataclass
 class DistState:
+    """Where this process runs. dist_on: a process group exists (launched by torchrun).
+    use_ddp: the policy is wrapped in DDP (world_size > 1, or parallel.force_ddp)."""
     dist_on: bool
     rank: int
     world_size: int
@@ -31,6 +43,8 @@ class DistState:
 
 
 def setup(cfg, backend: str | None = None) -> DistState:
+    """Join the process group if torchrun set RANK/WORLD_SIZE (NCCL on GPUs, gloo on CPU for tests),
+    and bind this process to GPU LOCAL_RANK. Without those variables: rank 0 of 1, no process group."""
     dist_on = "RANK" in os.environ and "WORLD_SIZE" in os.environ
     cuda = torch.cuda.is_available()
     if dist_on:
@@ -50,6 +64,7 @@ def setup(cfg, backend: str | None = None) -> DistState:
 
 
 def teardown(st: DistState) -> None:
+    """Barrier, then destroy the process group, so no rank exits while another still communicates."""
     if st.dist_on and dist.is_initialized():
         # naming the device avoids NCCL's "barrier(): using the device under current context" warning
         dist.barrier(device_ids=[st.local_rank]) if st.device.type == "cuda" else dist.barrier()
@@ -65,6 +80,9 @@ def seed_everything(seed: int) -> None:
 
 
 def wrap_ddp(model: torch.nn.Module, cfg, st: DistState) -> torch.nn.Module:
+    """DDP(model) with parallel.bucket_cap_mb buckets and the configured comm hook, or the model itself
+    when DDP is off. Construction broadcasts rank 0's weights to all ranks (a collective: every rank
+    must call it). Keep a reference to the unwrapped model for generate(), evaluation and checkpoints."""
     if not st.use_ddp:
         return model
     kw = {"bucket_cap_mb": cfg.parallel.bucket_cap_mb}
@@ -76,6 +94,8 @@ def wrap_ddp(model: torch.nn.Module, cfg, st: DistState) -> torch.nn.Module:
 
 
 def register_comm_hook(ddp: DDP, cfg) -> None:
+    """parallel.comm_hook: "none" (fp32 all-reduce) or "fp16" (gradients cast to fp16 for the
+    all-reduce and back: half the bytes, equal up to rounding)."""
     hook = cfg.parallel.comm_hook
     if hook == "none":
         return
@@ -99,7 +119,11 @@ def reduce_metrics(m: dict, st: DistState) -> dict:
     """One cross-rank reduction per step: sum token counts and pol_* sums; max for times (t_*), memory (mem_*)
     and *_max (the slowest rank sets the pace); min for *_min; mean for everything else.
     Adds rollout_imbalance = max(t_rollout) / mean(t_rollout).
-    The min rule rides on the MAX all-reduce (min(x) = -max(-x)), so there are still two collectives."""
+    The min rule rides on the MAX all-reduce (min(x) = -max(-x)), so there are still two collectives.
+
+    Called after the step timer has stopped (its time counts as log time). Every rank must call it
+    with the same set of keys: values are packed by sorted key, so a key present on only some ranks
+    would misalign the vectors. Without a process group it returns a copy (rollout_imbalance = 1)."""
     keys = sorted(m)
     if not st.dist_on:
         out = dict(m)

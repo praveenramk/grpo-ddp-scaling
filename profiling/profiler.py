@@ -14,7 +14,11 @@ from torch.profiler import ProfilerActivity, profile, schedule, tensorboard_trac
 
 
 def make_profiler(cfg, run_dir: str, rank: int, device: torch.device):
-    """A started-later torch.profiler.profile object, or None unless profiling.level == full."""
+    """A started-later torch.profiler.profile object, or None unless profiling.level == full.
+
+    train.py calls prof.step() once per iteration, so the schedule counts training steps: skip
+    `wait`, warm up for `warmup`, record `active` steps, once (repeat=1). The traces carry the
+    grpo/<phase> labels from train/step.py. Shapes and stacks are off to keep the trace smaller."""
     if cfg.profiling.level != "full":
         return None
     p = cfg.profiling
@@ -27,11 +31,13 @@ def make_profiler(cfg, run_dir: str, rank: int, device: torch.device):
 
 
 def _device_time_us(evt) -> float:
+    """Self device time of a key_averages() row; the attribute name differs across torch versions."""
     t = getattr(evt, "self_device_time_total", None)
     return float(t if t is not None else getattr(evt, "self_cuda_time_total", 0.0))
 
 
 def _is_device_kernel(evt) -> bool:
+    """True for GPU-side rows (or when the row carries no device type)."""
     dt = getattr(evt, "device_type", None)
     return dt is None or dt == torch.autograd.DeviceType.CUDA
 

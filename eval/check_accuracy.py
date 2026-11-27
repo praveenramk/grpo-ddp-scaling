@@ -41,6 +41,7 @@ def untagged_gold(sample: dict) -> bool:
 
 
 def report(run_dir: str) -> str:
+    """The four-part text report for one run directory (needs config.json, samples.jsonl, metrics.jsonl)."""
     run_dir = run_dir.rstrip("/")
     with open(os.path.join(run_dir, "config.json")) as f:
         cfg = json.load(f)

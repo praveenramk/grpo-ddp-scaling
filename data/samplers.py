@@ -1,5 +1,8 @@
 """Samplers: DistributedSampler wrapper and an infinite batch iterator.
 
+Under torchrun each rank reads a disjoint shard of the shuffled problem pool, so N GPUs see N
+different batches per step. On one GPU there is no sampler and the DataLoader shuffles itself.
+
 LengthAwareSampler (stretch goal S2) is added later.
 """
 from __future__ import annotations
@@ -22,7 +25,8 @@ def make_sampler(dataset: Dataset, world_size: int, rank: int, dist_on: bool,
 
 
 def infinite_batches(loader: Iterable, sampler: Optional[DistributedSampler] = None) -> Iterator:
-    """Cycle over the loader forever, calling sampler.set_epoch(epoch) each pass."""
+    """Cycle over the loader forever, calling sampler.set_epoch(epoch) each pass, so every pass over the
+    data is a new shuffle that all ranks agree on. Training is counted in steps, not epochs."""
     epoch = 0
     while True:
         if sampler is not None:

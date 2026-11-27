@@ -1,4 +1,15 @@
-"""Per-token log-probs (full logits). The chunked memory-saving version is P3 (planned)."""
+"""Per-token log-probs (full logits). The chunked memory-saving version is P3 (planned).
+
+Used by three passes of train/step.py: old_logprobs and ref_logprobs (no grad) and every PPO epoch of
+the update (with grad). Convention: logits[:, t] predicts labels[:, t + 1], so outputs have T-1
+positions and align with valid_mask (train/rollout.py::valid_mask_from).
+
+Log-probs are computed in fp32 even under fp16 autocast, as in the reference: a log-softmax over
+Qwen's 152k-token vocabulary is imprecise in fp16, and the ratio exp(lp_new - lp_old) amplifies
+small errors. The cost is memory:
+the [N, T, V] logits plus their fp32 copy are the largest short-lived tensors of the logprob and
+update phases (docs/BOTTLENECK_ANALYSIS.md §4); micro-batching bounds N.
+"""
 from __future__ import annotations
 
 import torch
@@ -21,12 +32,15 @@ def token_logprobs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def token_logprobs_and_entropy(logits: torch.Tensor, labels: torch.Tensor,
                                chunk: int = ENTROPY_CHUNK) -> tuple[torch.Tensor, torch.Tensor]:
-    """(token_logprobs(logits, labels), entropy of the next-token distribution), both [N, T-1].
+    """(token_logprobs(logits, labels), entropy of the next-token distribution), both [N, T-1], fp32.
 
     For the no-grad old-policy pass. ONE log_softmax per chunk of positions gives both outputs:
     the log-prob is gathered from it (cross_entropy is exactly log_softmax + this gather, so the
     values equal token_logprobs) and the entropy -sum(p log p) reuses it, so there is no second
-    vocabulary-wide normalization. Extra memory is bounded by `chunk` positions."""
+    vocabulary-wide normalization. Extra memory is bounded by `chunk` positions.
+
+    Entropy is returned for every position, prompt included; callers weight it with valid_mask.
+    With reuse_epoch0_logprobs (O1) the update calls this on detached logits, as a diagnostic only."""
     shifted = logits[:, :-1, :]
     tgt = labels[:, 1:]
     lp = torch.empty(tgt.shape, dtype=torch.float32, device=logits.device)

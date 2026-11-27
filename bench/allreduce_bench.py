@@ -29,11 +29,15 @@ def bandwidths(n_bytes: int, seconds: float, world: int) -> tuple[float, float]:
 
 
 def _sync(device):
+    """Wait for queued GPU work before reading the clock (no-op on CPU)."""
     if device.type == "cuda":
         torch.cuda.synchronize(device)
 
 
 def bench(sizes_mb, dtype: torch.dtype, warmup: int, iters: int, device) -> list[dict]:
+    """Mean time of `iters` back-to-back all-reduces per message size, after `warmup` untimed ones.
+    A barrier lines the ranks up before the clock starts, so no rank's time includes waiting for a
+    late peer (the opposite of what the training step's all-reduce measures). All ranks must call it."""
     world = dist.get_world_size()
     rows = []
     for mb in sizes_mb:
@@ -56,6 +60,7 @@ def bench(sizes_mb, dtype: torch.dtype, warmup: int, iters: int, device) -> list
 
 
 def main(argv=None) -> list[dict]:
+    """Run the sweep on every rank; rank 0 prints the table and writes --out."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes-mb", type=float, nargs="+", default=DEFAULT_SIZES_MB)
     ap.add_argument("--dtypes", nargs="+", default=["float32", "float16"],

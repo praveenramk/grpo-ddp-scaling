@@ -3,9 +3,19 @@
   1 GPU:   python -m train.train --config configs/single_gpu.yaml --set run.max_steps=20
   N GPUs:  torchrun --standalone --nproc_per_node=N -m train.train --config configs/ddp_2gpu.yaml
 
+The same code runs on any GPU count; train/distributed.py::setup() detects how it was launched.
+Each rank seeds with run.seed + rank (different rollouts per rank), loads its own policy copy and
+optimizer, and reads a disjoint shard of the prompts. With grpo.global_batch_size > 0 (strong
+scaling) the per-GPU batch is derived as global / world_size, and a world size that does not
+divide it is an error, so a launch never silently changes the global batch.
+
 Setup order (seed -> tokenizer -> policy -> reference -> DDP -> optimizer -> data) follows
 reference/grpo_train_v100.py so the RNG state, and therefore the data order and the first
 rollouts, match the reference on the parity check.
+
+One iteration of the loop: fetch a batch (t_data) -> grpo_step (t_step, synchronized) ->
+reduce_metrics + rank-0 logging (t_log) -> optional checkpoint (t_ckpt) -> optional held-out eval
+(t_eval, excluded from training time) -> profiler/memory-snapshot step hooks.
 
 Time accounting per iteration (plan §7): wall = t_data + t_step + t_log + t_ckpt + residual.
 t_log and t_ckpt of an iteration are only known after its metrics line is written, so each line
@@ -59,6 +69,7 @@ class Startup:
 
 
 def load_tokenizer(cfg):
+    """Left padding: generate() appends new tokens on the right, so batched prompts must end aligned."""
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.name)
     tokenizer.padding_side = "left"
@@ -68,6 +79,7 @@ def load_tokenizer(cfg):
 
 
 def load_policy(cfg, device):
+    """The trainable policy in fp32 (master weights; autocast supplies fp16 compute)."""
     from transformers import AutoModelForCausalLM
     policy = AutoModelForCausalLM.from_pretrained(cfg.model.name, dtype=policy_dtype()).to(device)
     policy.train()
@@ -75,6 +87,7 @@ def load_policy(cfg, device):
 
 
 def load_reference(cfg, device):
+    """Frozen reference model for the KL term (fp16 in fp16 mode); loaded only when kl_coef > 0."""
     from transformers import AutoModelForCausalLM
     ref_model = AutoModelForCausalLM.from_pretrained(cfg.model.name, dtype=ref_dtype(cfg)).to(device)
     ref_model.eval()
@@ -84,11 +97,13 @@ def load_reference(cfg, device):
 
 
 def save_checkpoint(model, tokenizer, path: str) -> None:
+    """HF checkpoint of the unwrapped model + tokenizer (rank 0 only; loadable by eval.evaluate)."""
     model.save_pretrained(path)
     tokenizer.save_pretrained(path)
 
 
 def main(argv=None):
+    """Train with the config from --config/--set; every rank runs this same function."""
     args = add_config_args(argparse.ArgumentParser(description=__doc__.splitlines()[0])).parse_args(argv)
     cfg = load_config(args.config, args.overrides)
     check_unimplemented(cfg)
@@ -117,7 +132,7 @@ def main(argv=None):
         startup.mark("reference_load")
     eos_ids = build_eos_ids(policy.generation_config.eos_token_id, tokenizer.eos_token_id)
     eos_tensor = torch.tensor(eos_ids, device=st.device)
-    policy_core = policy
+    policy_core = policy                  # unwrapped model: generate(), held-out eval and checkpoints
     policy = wrap_ddp(policy, cfg, st)
     startup.mark("ddp_wrap")
     optimizer = build_optimizer(policy, cfg)
@@ -131,6 +146,7 @@ def main(argv=None):
     assert len(dataset) >= need, f"only {len(dataset)} problems; need batch_size x world_size = {need}"
     sampler = make_sampler(dataset, st.world_size, st.rank, st.dist_on)
     workers = cfg.data.num_workers
+    # drop_last: every rank gets exactly batch_size prompts per step (equal per-rank work and DDP weight)
     loader = DataLoader(dataset, batch_size=cfg.grpo.batch_size, sampler=sampler, shuffle=sampler is None,
                         collate_fn=make_collate(tokenizer), num_workers=workers, drop_last=True,
                         persistent_workers=workers > 0)
@@ -211,6 +227,7 @@ def main(argv=None):
                 local.update(resources.sample())
 
             t_log0 = time.perf_counter()
+            # the step's one cross-rank collective, outside t_step; counted as log time
             m = reduce_metrics(local, st)
             m.update(finalize_stats(m, cfg.grpo.kl_coef))   # token-weighted ratios from the summed pol_* parts
             if "t_rollout" in m:

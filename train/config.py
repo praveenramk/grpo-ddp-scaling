@@ -4,6 +4,11 @@
 
 `configs/base.yaml` is always loaded first; each extra file overrides only the keys it
 sets; `--set a.b=value` overrides are applied last. Unknown keys raise.
+
+Values are type-checked against the dataclass fields (and CHOICES for enumerated strings), so a typo
+in a YAML file or a --set fails at startup instead of silently running a different experiment.
+train.py writes the resolved config to runs/<run>/config.json. The dataclass defaults equal
+configs/base.yaml (the reference algorithm, with batch_size 1 and init_scale 1024).
 """
 from __future__ import annotations
 
@@ -37,6 +42,7 @@ class DataCfg:
 
 @dataclass
 class GrpoCfg:
+    """GRPO algorithm settings (defaults = the reference algorithm)."""
     batch_size: int = 1          # prompts per GPU per step
     global_batch_size: int = 0   # prompts per step over all GPUs; > 0 sets batch_size = this / world_size
     K: int = 4                   # rollouts per prompt
@@ -72,6 +78,8 @@ class MemoryCfg:
 
 @dataclass
 class ParallelCfg:
+    """Parallelism and speed switches. Each optimization flag is off by default and changes how a step
+    runs, not what it computes (exact, or equal up to rounding for comm_hook=fp16 and generate_sdpa)."""
     force_ddp: bool = False
     bucket_cap_mb: int = 25
     comm_hook: str = "none"      # none | fp16
@@ -109,6 +117,9 @@ class EvalCfg:
 
 @dataclass
 class ProfilingCfg:
+    """level: minimal = only the synchronized t_step (overhead baseline); standard = per-phase
+    synchronized timers, per-phase memory and host resources (all timing runs); full = standard plus
+    torch.profiler over wait/warmup/active steps (traces only, never for timing)."""
     level: str = "standard"      # minimal | standard | full
     wait: int = 2
     warmup: int = 1
@@ -159,6 +170,7 @@ def _field_types(cls) -> dict[str, Any]:
 
 
 def _coerce(value: Any, tp: Any, where: str) -> Any:
+    """Convert a YAML value to the field type tp (bool, int, float, str or Optional[...]), or raise."""
     origin = typing.get_origin(tp)
     if origin is typing.Union or origin is types.UnionType:
         args = [a for a in typing.get_args(tp) if a is not type(None)]
@@ -253,6 +265,7 @@ def apply_override(cfg: Config, override: str) -> None:
 
 def load_config(paths: list[str] | None = None, overrides: list[str] | None = None,
                 base: str | None = BASE_CONFIG) -> Config:
+    """Defaults <- base YAML <- each file in `paths` (base not applied twice) <- `overrides`."""
     cfg = Config()
     files = ([base] if base else []) + [p for p in (paths or [])
                                         if not base or os.path.abspath(p) != os.path.abspath(base)]

@@ -1,4 +1,11 @@
-"""Problem dataset, prompt template and collate (ported from reference/grpo_train_v100.py)."""
+"""Problem dataset, prompt template and collate (ported from reference/grpo_train_v100.py).
+
+The data stage of one training step. The DataLoader's worker processes run the collate, which
+applies the chat template and returns prompt strings; tokenization happens later, in the prep phase
+of train/step.py on the training process. Measured data wait is ~0% of an iteration, so this stage
+is not a bottleneck (docs/BOTTLENECK_ANALYSIS.md C1). Each row is (problem, expected answer); the
+same prompt template is used by held-out evaluation (eval/evaluate.py).
+"""
 from __future__ import annotations
 
 import os
@@ -37,6 +44,7 @@ def build_prompt(question: str) -> list[dict]:
 
 
 def _stream_rows(n: int) -> list[tuple[str, str]]:
+    """First n distinct problems with a non-empty answer from OMI-2, streamed (fallback, no parquet)."""
     from datasets import load_dataset
     stream = load_dataset(STREAM_DATASET, split=STREAM_SPLIT, streaming=True)
     seen, rows = set(), []
@@ -65,6 +73,8 @@ def load_rows(path: str, stream_fallback_n: int, max_problem_chars: int) -> tupl
 
 
 class ProblemDataset(Dataset):
+    """In-memory list of (problem, answer) rows; `source` records where they came from (config.json)."""
+
     def __init__(self, rows: list[tuple[str, str]]):
         self.rows = rows
 

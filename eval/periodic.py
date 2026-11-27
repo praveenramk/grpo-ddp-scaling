@@ -30,10 +30,12 @@ def wilson_interval(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
 
 
 def shard(problems: list, rank: int, world_size: int) -> list:
+    """Round-robin split: every problem is evaluated by exactly one rank."""
     return problems[rank::world_size]
 
 
 def counts_to_result(c: dict) -> dict:
+    """Summed counts -> rates with a Wilson 95% interval on accuracy."""
     n = c["n"]
     lo, hi = wilson_interval(c["correct"], n)
     return {"n": int(n), "accuracy": c["correct"] / n if n else float("nan"),
@@ -51,6 +53,9 @@ def steps_to_run(cfg) -> int:
 
 
 class PeriodicEval:
+    """Held-out evaluation inside a training run: a fixed GSM8K subset every eval.every steps, and
+    optionally the full test set at the end. Greedy decoding with the training grader."""
+
     def __init__(self, cfg, st, tokenizer, autocast, problems: list[tuple[str, str]] | None = None,
                  gen_opts=None):
         self.cfg, self.st, self.tokenizer, self.autocast = cfg, st, tokenizer, autocast
@@ -64,11 +69,12 @@ class PeriodicEval:
         self.full = allp
 
     def due(self, step: int) -> bool:
-        """After 0-based step `step` (the final step is handled by run_final)."""
+        """After 0-based step `step`. False for the last step: train.py runs the final eval itself."""
         return self.enabled and (step + 1) % self.cfg.eval.every == 0 and step + 1 < steps_to_run(self.cfg)
 
     def run(self, model, full: bool = False) -> tuple[dict, float]:
-        """(result, seconds). All ranks must call this together."""
+        """(result, seconds). All ranks must call this together (one all-reduce of the counts).
+        The time is synchronized at both ends and excluded from the training time."""
         problems = self.full if full else self.subset
         sync(self.st.device)
         t0 = time.perf_counter()

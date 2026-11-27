@@ -65,6 +65,7 @@ def speedup_lines(runs: list[tuple[str, dict]]) -> list[str]:
 
 
 def table(runs: list[tuple[str, dict]]) -> str:
+    """ROWS as a text table (one column per run), followed by the speedup lines."""
     w = max([len(n) for n, _ in runs] + [14]) + 2
     lines = [f"{'':26}" + "".join(f"{n:>{w}}" for n, _ in runs)]
     for label, fn in ROWS:

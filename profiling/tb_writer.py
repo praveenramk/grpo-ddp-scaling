@@ -15,6 +15,8 @@ import time
 
 
 class ScalarEventWriter:
+    """TensorBoard event file with scalar records only; used from the AsyncWriter thread."""
+
     def __init__(self, log_dir: str):
         # imported here so the rest of the logger works without tensorboard installed
         from tensorboard.compat.proto.event_pb2 import Event

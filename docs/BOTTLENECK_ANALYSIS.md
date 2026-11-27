@@ -7,7 +7,33 @@ A living log of every performance bottleneck found in the training pipeline: wha
 
 **Status legend:** ✅ fixed · 🔍 verifying the cause · 🛠️ fix in progress · 💡 proposed · ⛔ dropped
 
-Last updated: Nov 26, 2026.
+Last updated: Nov 27, 2026.
+
+## Summary
+
+**Bottlenecks, fixes and results** (1 GPU unless noted; step times exclude warm-up; details in the linked sections):
+
+| # | Bottleneck | Evidence | Fix | Exact? | Result |
+|---|---|---|---|---|---|
+| B1 | Logging I/O on NFS: 82% of each iteration (§2) | time accounting, `cal_g12_m4` | single-file event writer + background I/O thread + `run.log: essential` | yes | ✅ iteration 109 s → 19.2 s; log 81.9% → 0.0% |
+| B2 | 4 PPO epochs: update 51–53% of the step (§2) | `pilot_lr*`, `fmt*_ep1` | `ppo_epochs: 1` (approved algorithm change, part of the baseline) | no (approved) | ✅ step 18.6 s → 11.5 s; accuracy 14.5% → 48.4% |
+| B3 | Allocator fragmentation, OOM retries (§2, §4) | reserved 33.1 GB vs peak 17.7 GB | `empty_cache()` after eval (done); `expandable_segments` (O4) | yes | partial; O4 not attempted |
+| G1/H1 | Generation 70% of the step; 43% of its GPU time in fp32→fp16 casts (§3) | `prof_1gpu`; CPU diagnosis Nov 27: fp32 **key cache** re-cast every token | **O2** `parallel.fp16_kv_cache` | yes, bit-exact | 🛠️ **[pending: `opt_variants`]** |
+| H2 | Attention kernel in one-token decoding (§3) | `fmha_cutlassF` 14% of GPU time | **O3** `parallel.generate_sdpa: math` | up to rounding | 🛠️ **[pending: `opt_variants`]** |
+| U1 | Redundant `old_logprobs` pass: 8% (§3) | with 1 epoch it equals the update's first forward | **O1** `parallel.reuse_epoch0_logprobs` | yes | ✅ 11.8 → 11.0 s/step (−6.8%), `o1_1gpu_t50` |
+| S2 | Straggler at 2 GPUs: faster rank waits ~2.7 s in the all-reduce (§5) | `prof_2gpu`, imbalance 1.11 | none (O6 length-aware assignment, optional) | – | reported, not fixed |
+| C | Communication (§5) | one ~1.98 GB fp32 all-reduce per step on NVLink | none needed (O7 not attempted) | – | **[pending: all-reduce benchmark]** |
+| G1 | Per-token launch overhead: ~1,470 kernels per token, median 4 µs (§3) | `prof_1gpu` | O5 static cache + CUDA graphs | yes | not attempted (out of scope, plan §8) |
+
+**Headline numbers, unoptimized vs optimized** (optimized = baseline + kept fixes; filled from `analysis/plots.py` → `docs/figures/report/summary_table.md`):
+
+| Pipeline | 1 GPU step | 2 GPUs strong: step, speedup, efficiency | 2 GPUs weak efficiency | Held-out accuracy (1 GPU / 2 GPUs) |
+|---|---|---|---|---|
+| Unoptimized (`fmt0.25_ep1`, `base_2gpu`, `weak_2gpu`) | 11.5 s | 9.2 s, 1.26–1.31×, 63–65% | 93–97% | 48.4% / 46.9% (parity) |
+| + O1 only (`o1_1gpu_t50`, 50 steps) | 11.0 s | – | – | – |
+| Optimized (B2.5 final runs) | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** |
+
+**The trade-off the multi-GPU results show:** a fix that shrinks the part that already scales (O1) makes every GPU count faster but lowers the 2-GPU speedup. A fix that shrinks generation (O2, O3) improves both (Amdahl, §6).
 
 ---
 
@@ -42,6 +68,8 @@ Last updated: Nov 26, 2026.
 - `analysis/profile_plots.py`: the profiler figures in §3 and §5 (four PNGs per trace).
 - `analysis/memory_report.py`: memory breakdown.
 - `analysis/curves.py`: accuracy curves and the parity check.
+- `analysis/plots.py`: the report figures and summary table (scaling, phase breakdown, all-reduce, imbalance, CPU sweep).
+- `bench/allreduce_bench.py`: pure all-reduce cost (no waiting), 1 MB to all fp32 gradients.
 
 ---
 

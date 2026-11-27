@@ -11,6 +11,8 @@ import torch
 
 
 class MemorySnapshot:
+    """Allocator-history recorder: start() before the loop, after_step() each step, stop() at the end."""
+
     def __init__(self, cfg, run_dir: str, rank: int, device: torch.device, steps: int = 3):
         self.enabled = (cfg.profiling.level == "full" and cfg.profiling.memory_snapshot
                         and device.type == "cuda")

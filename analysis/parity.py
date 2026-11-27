@@ -53,6 +53,7 @@ def divergence_step(ref_metrics, ref_samples, new_metrics, new_samples) -> int:
 
 
 def loose_loss_ok(a: float, b: float) -> bool:
+    """Same sign and within LOSS_RATIO of each other; two near-zero losses also pass."""
     if not (math.isfinite(a) and math.isfinite(b)):
         return False
     if abs(a) < LOSS_EPS or abs(b) < LOSS_EPS:
@@ -61,6 +62,7 @@ def loose_loss_ok(a: float, b: float) -> bool:
 
 
 def compare(ref_metrics, ref_samples, new_metrics, new_samples) -> list[tuple[str, bool, str]]:
+    """All parity checks as (name, passed, detail); see the module docstring for the rules."""
     checks = []
     n = min(len(ref_metrics), len(new_metrics))
     checks.append(("same number of steps", len(ref_metrics) == len(new_metrics) and n > 0,
@@ -101,6 +103,7 @@ def compare(ref_metrics, ref_samples, new_metrics, new_samples) -> list[tuple[st
 
 
 def per_step_table(ref_metrics, new_metrics) -> str:
+    """Reward, loss, step time and skipped updates of both runs, one line per step."""
     lines = [f"{'step':>4} | {'reward ref':>10} {'new':>6} | {'loss ref':>9} {'new':>9} | "
              f"{'t_step ref':>10} {'new':>6} | {'skip ref':>8} {'new':>4}"]
     for i in range(min(len(ref_metrics), len(new_metrics))):

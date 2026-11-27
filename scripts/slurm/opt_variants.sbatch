@@ -2,6 +2,8 @@
 # B2.4 optimization attempts in ONE job (one queue wait), from the repo root:
 #   sbatch scripts/slurm/opt_variants.sbatch
 #   VARIANTS="ctrl o2" STEPS=50 sbatch scripts/slurm/opt_variants.sbatch     # a subset
+#   1-GPU partitions (e.g. courses-gpu allows 1 GPU per job; 2 GPUs -> QOSMaxGRESPerJob, never starts):
+#     sbatch -p <partition> --gres=gpu:v100-sxm2:1 scripts/slurm/opt_variants.sbatch   # skips the all-reduce bench
 #
 # 1) 50-step 1-GPU timing runs of baseline_g12 + O1, back to back on the SAME GPU (the first of the
 #    two), so node-to-node noise cancels in the comparison:
@@ -57,9 +59,14 @@ for V in $VARIANTS; do
 done
 
 export CUDA_VISIBLE_DEVICES=$ALL_GPUS
-echo "=== all-reduce benchmark, 2 GPUs ==="
-$TORCHRUN --standalone --nproc_per_node=2 -m bench.allreduce_bench --out "$OUT_DIR/allreduce_2gpu_$TAG.json" \
-    || echo "all-reduce benchmark FAILED" >&2
+N_GPUS=$(echo "$ALL_GPUS" | tr ',' '\n' | grep -c .)
+if [[ "$N_GPUS" -ge 2 ]]; then
+    echo "=== all-reduce benchmark, 2 GPUs ==="
+    $TORCHRUN --standalone --nproc_per_node=2 -m bench.allreduce_bench --out "$OUT_DIR/allreduce_2gpu_$TAG.json" \
+        || echo "all-reduce benchmark FAILED" >&2
+else
+    echo "=== all-reduce benchmark skipped: this job has $N_GPUS GPU (submit a 2-GPU job for it) ==="
+fi
 
 echo "=== comparison (first column = control) ==="
 $PY -m analysis.compare_runs "${RUNS[@]}" | tee "$OUT_DIR/opt_variants_$TAG.txt"
