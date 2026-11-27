@@ -51,8 +51,10 @@ def steps_to_run(cfg) -> int:
 
 
 class PeriodicEval:
-    def __init__(self, cfg, st, tokenizer, autocast, problems: list[tuple[str, str]] | None = None):
+    def __init__(self, cfg, st, tokenizer, autocast, problems: list[tuple[str, str]] | None = None,
+                 gen_opts=None):
         self.cfg, self.st, self.tokenizer, self.autocast = cfg, st, tokenizer, autocast
+        self.gen_opts = gen_opts
         e = cfg.eval
         self.enabled = e.every > 0
         if not self.enabled:
@@ -72,7 +74,8 @@ class PeriodicEval:
         t0 = time.perf_counter()
         mine = shard(problems, self.st.rank, self.st.world_size)
         items, timing = run_eval(model, self.tokenizer, mine, self.cfg.eval.batch_size,
-                                 self.cfg.grpo.max_new_tokens, self.st.device, self.autocast)
+                                 self.cfg.grpo.max_new_tokens, self.st.device, self.autocast,
+                                 gen_opts=self.gen_opts)
         model.train()
         if self.st.device.type == "cuda":
             # The eval generates in batches of eval.batch_size (32) and leaves the caching allocator

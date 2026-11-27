@@ -19,7 +19,7 @@ one GPU. m = 0 processes all sequences at once (the reference behavior).
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import torch
@@ -31,7 +31,7 @@ from train.distributed import DistState
 from train.logprobs import token_logprobs, token_logprobs_and_entropy
 from train.loss import add_stats, grpo_loss_stats, grpo_per_response, stats_to_local
 from train.rewards import combine_rewards, score_texts
-from train.rollout import build_masks, generate, valid_mask_from
+from train.rollout import GenOptions, build_masks, generate, valid_mask_from
 from train.schedule import get_lr
 
 PHASES = ["prep", "rollout", "old_logprobs", "ref_logprobs", "reward", "update"]
@@ -62,6 +62,7 @@ class StepContext:
     eos_tensor: torch.Tensor
     autocast: Callable
     fp16: bool
+    gen_opts: GenOptions = field(default_factory=GenOptions)   # O2/O3 generation options
 
 
 def check_unimplemented(cfg) -> None:
@@ -116,7 +117,7 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
         with phase("rollout"):
             ctx.policy.eval()
             gens = generate(ctx.policy_core, input_ids, prompt_mask, cfg, ctx.eos_ids,
-                            ctx.tokenizer.pad_token_id, autocast)
+                            ctx.tokenizer.pad_token_id, autocast, ctx.gen_opts)
             ctx.policy.train()
             masks = build_masks(gens, prompt_mask, prompt_len, K, ctx.eos_tensor)
             attn_mask, labels = masks.attn_mask, masks.labels

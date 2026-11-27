@@ -78,6 +78,8 @@ class ParallelCfg:
     micro_batch_seqs: int = 0
     length_aware: bool = False
     reuse_epoch0_logprobs: bool = False   # O1: no separate old_logprobs pass (train/step.py)
+    fp16_kv_cache: bool = False  # O2: generation KV cache in fp16 (exact; train/rollout.py)
+    generate_sdpa: str = "default"  # O3: attention kernel during generation: default | math | efficient
 
 
 @dataclass
@@ -144,6 +146,7 @@ CHOICES = {
     ("parallel", "comm_hook"): {"none", "fp16"},
     ("profiling", "level"): {"minimal", "standard", "full"},
     ("run", "log"): {"all", "essential"},
+    ("parallel", "generate_sdpa"): {"default", "math", "efficient"},
 }
 
 

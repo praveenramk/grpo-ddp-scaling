@@ -9,20 +9,72 @@ import torch
 IGNORE_INDEX = -100
 
 
+# --------------------------------------------------------------------------
+# Generation speed options (docs/BOTTLENECK_ANALYSIS.md O2, O3). Both default off.
+# --------------------------------------------------------------------------
+def _cache_kwarg() -> str:
+    """Name of generate()'s cache argument: `cache` in recent transformers, `past_key_values` before."""
+    try:
+        from transformers.generation.utils import ALL_CACHE_NAMES
+        return "cache" if "cache" in ALL_CACHE_NAMES else "past_key_values"
+    except ImportError:
+        return "past_key_values"
+
+
+def make_half_kv_cache(dtype: torch.dtype = torch.float16):
+    """A DynamicCache that stores keys and values in `dtype` (O2).
+
+    Under fp16 autocast, Qwen2's rotary embedding multiplies the fp16 keys by fp32 cos/sin, so the
+    keys come out fp32 and the default cache stores them in fp32. Attention then casts the WHOLE
+    key cache to fp16 again in every layer at every token step. Casting each new key once, when it
+    is stored, gives attention bit-identical fp16 inputs: autocast would have produced exactly these
+    values. Only the casts move; nothing that is computed changes."""
+    from transformers import DynamicCache
+
+    class HalfKVCache(DynamicCache):
+        def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+            return super().update(key_states.to(dtype), value_states.to(dtype), layer_idx, *args, **kwargs)
+
+    return HalfKVCache()
+
+
+
+@dataclass
+class GenOptions:
+    fp16_kv_cache: bool = False   # O2: store the KV cache in fp16 (exact; only with fp16 autocast)
+    sdpa_backend: str = "default" # O3: attention kernel during generation only (default = PyTorch's choice)
+
+    def kwargs(self) -> dict:
+        """Extra generate() arguments; a fresh cache per call."""
+        return {_cache_kwarg(): make_half_kv_cache()} if self.fp16_kv_cache else {}
+
+    def context(self):
+        if self.sdpa_backend == "default":
+            return nullcontext()
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        return sdpa_kernel({"math": SDPBackend.MATH, "efficient": SDPBackend.EFFICIENT_ATTENTION}[self.sdpa_backend])
+
+
+def gen_options(cfg, fp16: bool) -> GenOptions:
+    p = cfg.parallel
+    return GenOptions(fp16_kv_cache=p.fp16_kv_cache and fp16, sdpa_backend=p.generate_sdpa)
+
+
 def generate(policy_core, input_ids: torch.Tensor, prompt_mask: torch.Tensor, cfg, eos_ids: list[int],
-             pad_token_id: int, autocast=nullcontext) -> torch.Tensor:
+             pad_token_id: int, autocast=nullcontext, opts: GenOptions | None = None) -> torch.Tensor:
     """K sampled rollouts per prompt -> [B*K, prompt_len + resp_len]; rows i*K..i*K+K-1 = prompt i.
 
     top_k=0 and repetition_penalty=1.0 override Qwen's generation_config, which would otherwise
     add top-k and a repetition penalty (rollouts must be sampled from the policy we train on).
     Call through the unwrapped model (policy.module under DDP)."""
     g = cfg.grpo
-    with torch.no_grad(), autocast():
+    opts = opts or GenOptions()
+    with torch.no_grad(), autocast(), opts.context():
         return policy_core.generate(
             input_ids=input_ids, attention_mask=prompt_mask,
             max_new_tokens=g.max_new_tokens, do_sample=True, num_return_sequences=g.K,
             top_p=g.top_p, temperature=g.temperature, top_k=0, repetition_penalty=1.0,
-            eos_token_id=eos_ids, pad_token_id=pad_token_id,
+            eos_token_id=eos_ids, pad_token_id=pad_token_id, **opts.kwargs(),
         )
 
 

@@ -30,7 +30,7 @@ from data.dataset import build_prompt
 from eval.grader import is_correct
 from train.config import add_config_args, load_config
 from train.rewards import extract_xml_answer, format_score
-from train.rollout import build_eos_ids
+from train.rollout import GenOptions, build_eos_ids, gen_options
 
 GSM8K = ("openai/gsm8k", "main")
 
@@ -94,10 +94,12 @@ def greedy_config(model, eos_ids: list[int], pad_id: int, max_new_tokens: int):
 # Generation loop (model-agnostic: works with the tiny CPU test model too)
 # --------------------------------------------------------------------------
 def run_eval(model, tokenizer, problems: list[tuple[str, str]], batch_size: int, max_new_tokens: int,
-             device: torch.device, autocast=None) -> tuple[list[dict], dict]:
-    """problems = [(question, gold)]. Returns (items in the original order, timing dict)."""
+             device: torch.device, autocast=None, gen_opts=None) -> tuple[list[dict], dict]:
+    """problems = [(question, gold)]. Returns (items in the original order, timing dict).
+    gen_opts: train.rollout.GenOptions (O2/O3 generation options), default off."""
     from contextlib import nullcontext
     autocast = autocast or nullcontext
+    gen_opts = gen_opts or GenOptions()
     eos_ids = build_eos_ids(model.generation_config.eos_token_id, tokenizer.eos_token_id)
     eos_tensor = torch.tensor(eos_ids, device=device)
     gen_cfg = greedy_config(model, eos_ids, tokenizer.pad_token_id, max_new_tokens)
@@ -114,8 +116,9 @@ def run_eval(model, tokenizer, problems: list[tuple[str, str]], batch_size: int,
         t0 = time.perf_counter()
         enc = tokenizer([prompts[i] for i in idx], return_tensors="pt", padding=True)
         input_ids, attn = enc["input_ids"].to(device), enc["attention_mask"].to(device)
-        with torch.no_grad(), autocast():
-            out = model.generate(input_ids=input_ids, attention_mask=attn, generation_config=gen_cfg)
+        with torch.no_grad(), autocast(), gen_opts.context():
+            out = model.generate(input_ids=input_ids, attention_mask=attn, generation_config=gen_cfg,
+                                 **gen_opts.kwargs())
         resp = out[:, input_ids.shape[1]:]
         is_eos = torch.isin(resp, eos_tensor)
         after = (is_eos.long().cumsum(1) - is_eos.long()) > 0
@@ -183,7 +186,7 @@ def main(argv=None):
 
     autocast = (lambda: torch.autocast("cuda", dtype=torch.float16)) if fp16 else None
     items, timing = run_eval(model, tokenizer, problems, args.batch_size, cfg.grpo.max_new_tokens,
-                             device, autocast)
+                             device, autocast, gen_opts=gen_options(cfg, fp16))
     result = {
         "checkpoint": args.checkpoint, **summarize(items),
         "settings": {"split": "test", "dataset": "/".join(GSM8K), "limit": args.limit,

@@ -108,7 +108,7 @@ Last updated: Nov 26, 2026.
 
 | Kernel | Share | Calls (2 steps) | Avg | Likely source |
 |---|---|---|---|---|
-| `float16_copy_kernel` (fp32 → fp16) | 17.1% | 122,456 | 30 µs | weight or activation casts under autocast (H1) |
+| `float16_copy_kernel` (fp32 → fp16) | 17.1% | 122,456 | 30 µs | casts under autocast; the large ones are the fp32 key cache, re-cast every token (H1, diagnosed Nov 27) |
 | `fmha_cutlassF` (memory-efficient attention, forward) | 14.1% | 13,440 | 228 µs | attention: ~6,700 calls per step = 24 layers × (253 token steps + 24 micro-batches) (H2) |
 | elementwise `gpu_kernel_impl_nocast` | 13.8% | 38,208 | 78 µs | large elementwise ops, likely top-p sampling over 48 × 152k scores (H3) |
 | `DeviceRadixSort` | 2.8% | 2,048 | 300 µs | top-p sort, ~4 per token step (H3) |
@@ -116,8 +116,11 @@ Last updated: Nov 26, 2026.
 | `fmha_cutlassB` (attention backward) | 2.1% | 576 | 800 µs | update |
 
 **Open hypotheses** (to verify before fixing):
-- **H1 🔍 (strongly supported by the profiler figures: casts are 43% of rollout's GPU time, ~12.8 ms per token step) Weights re-converted to fp16 on every token step.** About 225 fp32→fp16 copies per token step, at ~30 µs each, which is the time to convert one of the large weight matrices. Autocast's weight cache (on by default) should make this happen once per rollout, not once per token. If confirmed, this costs ~4–7 ms per token step, roughly 20% of generation.
-  - **How to verify:** an 8-step profile with `record_shapes` (are the copy inputs weight-shaped?), or a CPU experiment with a tiny Qwen-style model counting casts per generated token.
+- **H1 ✅ diagnosed (Nov 27, CPU experiment): the cast time is the KV cache, not the weights.** Casts are 43% of rollout's GPU time (~12.8 ms per token step).
+  - **Weights: ruled out.** A tiny Qwen2 model under fp16 autocast, with every fp32→fp16 conversion counted (torch 2.14.1, transformers 5.24.1): autocast's weight cache works inside `generate()`. Each weight is cast once per rollout, not once per token. (It would break under `torch.inference_mode`, which we don't use.)
+  - **The cause: keys are cached in fp32.** Qwen2's rotary embedding multiplies the fp16 keys by fp32 cos/sin (the residual stream is fp32 under autocast), so the keys come out fp32, and the cache stores them in fp32 (values stay fp16). Every token, every layer, attention casts the **whole key cache** to fp16 again. With left-padded prompts, transformers also repeats the 2 KV heads to 14 before attention, so the cast runs on a tensor 7× larger. The work grows with sequence length, which matches GPU busy % rising from 45% to 65% over decoding.
+  - Per token step there are ~169 casts (24 layers × 7 + `lm_head`); 24 of them are the large key-cache casts. The rest are small activation casts.
+  - **Fix: O2.**
 - **H2 🔍 The attention kernel is a poor fit for one-token-at-a-time decoding.** It takes 228 µs per call (averaged with the update's larger calls). A different scaled-dot-product-attention backend during generation only might be cheaper. Results are the same up to floating-point rounding.
 - **H3 Top-p sampling over the full 152k vocabulary,** with a sort plus several full-vocabulary elementwise ops every token step. This is part of the algorithm (top_p 0.9, top_k 0), so it stays. It is reported as a fixed cost.
 
@@ -127,7 +130,7 @@ Last updated: Nov 26, 2026.
 *Per step: rollout 13.44 s wall with 7.6 s of GPU work (56% busy under the profiler; ~90% in a timing run, where rollout takes 8.3 s). old_logprobs 0.93 s at 95%, update 2.59 s at 94%. Reward is CPU-only (0.22 s).*
 
 ![GPU time by kernel type](figures/prof_1gpu_rank0_kernel_time_by_type.png)
-*Per step: of rollout's 7.53 s of GPU work, **dtype casts / copies take ~3.25 s (43%)**, more than the actual matrix math (GEMM ~1.05 s) and attention (~1.35 s) together. Then elementwise ~0.8 s, sort/scan for top-p sampling ~0.55 s, other ~0.5 s. In the update, casts are a small part (~0.3 s of 2.42 s). This strongly supports H1.*
+*Per step: of rollout's 7.53 s of GPU work, **dtype casts / copies take ~3.25 s (43%)**, more than the actual matrix math (GEMM ~1.05 s) and attention (~1.35 s) together. Then elementwise ~0.8 s, sort/scan for top-p sampling ~0.55 s, other ~0.5 s. In the update, casts are a small part (~0.3 s of 2.42 s). The Nov 27 diagnosis traced these casts to the fp32 key cache (H1).*
 
 ![Kernel durations per phase](figures/prof_1gpu_rank0_kernel_durations.png)
 *Kernel durations over the 2 profiled steps: rollout runs ~372k kernels per step with a **median of 4 µs** (mean 20 µs, pulled up by the casts and attention). Kernels that short are on the order of a kernel launch itself. old_logprobs (~18k per step) and update (~52k per step) have a median of 16 µs.*
@@ -234,9 +237,9 @@ Rules for every fix:
 
 | ID | Bottleneck | Fix | Expected 1-GPU gain | Effect on multi-GPU scaling | Exact? | Status | Result |
 |---|---|---|---|---|---|---|---|
-| O1 | U1 redundant `old_logprobs` | `parallel.reuse_epoch0_logprobs: true`: the old log-probs are the update's first forward (detached); entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes (CPU test: identical loss, gradient norm, parameters, ratio, clip, approx KL, entropy at 1 and 2 epochs) | 🛠️ implemented; awaiting the 50-step timing run | – |
-| O2 | H1 weight re-cast per token | find out why autocast's cache misses inside `generate()`, then avoid the repeated casts | up to ~20% of rollout | **better speedup**: it shrinks the part that doesn't scale | yes | 🔍 | – |
-| O3 | H2 attention kernel in decoding | choose a different attention backend only during generation; benchmark | part of 14% | better speedup | up to rounding | 🔍 | – |
+| O1 | U1 redundant `old_logprobs` | `parallel.reuse_epoch0_logprobs: true`: the old log-probs are the update's first forward (detached); entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes (CPU test: identical loss, gradient norm, parameters, ratio, clip, approx KL, entropy at 1 and 2 epochs) | ✅ measured (`o1_1gpu_t50`) | **11.8 → 11.0 s/step (−0.8 s, −6.8%)**. `old_logprobs` 8% → 0%; update 2.5 → 2.7 s (+9%, the entropy diagnostic is now an extra log_softmax inside the update); rollout unchanged (8.3 vs 8.1 s); peak memory 17.7 → 17.6 GB; reward, format and accuracy within noise |
+| O2 | H1 fp32 key cache re-cast every token | `parallel.fp16_kv_cache: true`: the generation cache stores keys in fp16, so each key is cast once when written instead of the whole cache every token (`train/rollout.py::make_half_kv_cache`) | most of the key-cache cast time (part of rollout's 43% in casts); the KV head repeat copies remain | **better speedup**: it shrinks the part that doesn't scale | **yes, bit-exact** (CPU test: identical tokens and logits under fp16 autocast) | 🛠️ implemented; timing run in `opt_variants.sbatch` | – |
+| O3 | H2 attention kernel in decoding | `parallel.generate_sdpa: math`: PyTorch's math attention during generation only (V100 has no flash kernel; the default is memory-efficient) | part of 14% | better speedup | up to rounding | 🛠️ implemented; timing run in `opt_variants.sbatch` | – |
 | O4 | B3 fragmentation + U2 small micro-batches | `expandable_segments:True`, then micro-batch 8 | a few %, steadier steps | neutral | yes | 💡 | – |
 | O5 | G1 per-token overhead (~1,470 kernels per token) | static KV cache + CUDA graphs / `torch.compile` | largest (rollout several-fold) | better speedup | yes | 💡 needs approval: plan §8 lists it as out of scope, and it may not work on V100 + PyTorch 2.14 | – |
 | O6 | S2 rank imbalance at 2+ GPUs | length-aware prompt assignment (plan S2) | 0 on 1 GPU; up to ~10% at 2 GPUs | better | yes | 💡 optional | – |
@@ -250,7 +253,7 @@ Rules for every fix:
 Model, with G = generation (doesn't scale) and U = the rest (scales):
 - T(1) = G + U and T(2) ≈ 0.93·G + U/2.
 - Unoptimized: 11.8 s → 9.5 s (1.24×).
-- O1 alone: 10.9 s → 9.0 s (1.21×).
+- O1 alone: 10.9 s → 9.0 s (1.21×). Measured at 1 GPU: 11.0 s.
 - Generation 2× cheaper: 7.7 s → 5.6 s (1.36×).
 
 ---

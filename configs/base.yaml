@@ -38,6 +38,8 @@ parallel:
   micro_batch_seqs: 0    # sequences per micro-batch (gradient accumulation); 0 = all at once
   length_aware: false    # stretch
   reuse_epoch0_logprobs: false   # O1: skip the old_logprobs pass; old log-probs = the update's first forward (exact)
+  fp16_kv_cache: false   # O2: generation stores keys in fp16 instead of re-casting the fp32 key cache every token (exact)
+  generate_sdpa: default # O3: attention kernel during generation only: default | math | efficient
 run:
   max_steps: 30
   seed: 42

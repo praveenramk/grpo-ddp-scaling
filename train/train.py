@@ -38,7 +38,7 @@ from train.distributed import (broadcast_object, reduce_metrics, seed_everything
                                wrap_ddp)
 from train.loss import finalize_stats, uses_kl
 from train.precision import autocast_ctx, make_scaler, policy_dtype, ref_dtype, use_fp16
-from train.rollout import build_eos_ids
+from train.rollout import build_eos_ids, gen_options
 from train.step import StepContext, build_optimizer, check_unimplemented, grpo_step
 
 
@@ -161,8 +161,9 @@ def main(argv=None):
 
         ctx = StepContext(cfg=cfg, st=st, policy=policy, policy_core=policy_core, ref_model=ref_model,
                           tokenizer=tokenizer, optimizer=optimizer, scaler=scaler, eos_ids=eos_ids,
-                          eos_tensor=eos_tensor, autocast=autocast_ctx(cfg), fp16=fp16)
-        periodic = PeriodicEval(cfg, st, tokenizer, autocast_ctx(cfg))
+                          eos_tensor=eos_tensor, autocast=autocast_ctx(cfg), fp16=fp16,
+                          gen_opts=gen_options(cfg, fp16))
+        periodic = PeriodicEval(cfg, st, tokenizer, autocast_ctx(cfg), gen_opts=ctx.gen_opts)
         startup.mark("eval_setup")
         resources = ResourceSampler() if cfg.profiling.level != "minimal" else None
         prof = make_profiler(cfg, run_dir, st.rank, st.device)
