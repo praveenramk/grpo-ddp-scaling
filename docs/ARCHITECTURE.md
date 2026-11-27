@@ -35,7 +35,7 @@ Notation: `B` = prompts per GPU (`grpo.batch_size`, default 1), `K` = rollouts p
 |---|---|---|---|---|
 | 1 | **prep** | Chat template (system prompt + "What is 2+2?" example + question) is applied by the collate; tokenize with **left padding**; move to GPU | CPU → GPU | `input_ids [B, P]`, `prompt_mask [B, P]` |
 | 2 | **rollout** | `policy_core.generate(do_sample, temperature=1.0, top_p=0.9, top_k=0, repetition_penalty=1.0, num_return_sequences=K)` under `no_grad` + fp16 autocast, eval mode. Then the masks are built (below) | GPU | `gens [B·K, T]`; rows `i·K … i·K+K−1` belong to prompt `i` |
-| 3 | **old_logprobs** | No-grad forward of the policy → per-token log-probs of the sampled tokens | GPU | `logprobs_old [B, K, T−1]` |
+| 3 | **old_logprobs** | No-grad forward of the policy → per-token log-probs of the sampled tokens. Skipped with `parallel.reuse_epoch0_logprobs: true` (O1): the update's first forward supplies them, which is exact because no optimizer step has happened yet | GPU | `logprobs_old [B, K, T−1]` |
 | 4 | **ref_logprobs** | No-grad forward of the fp16 reference model | GPU | `logprobs_ref [B, K, T−1]` |
 | 5 | **reward** | Decode → format reward + correctness reward → group-relative advantages | CPU | `rewards [B, K]`, `adv [B, K]` |
 | 6 | **update** | `ppo_epochs` (4) × (forward → loss → scaled backward → unscale → clip → scaler step → zero grad) | GPU | gradients, **all-reduced under DDP** |

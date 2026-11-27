@@ -224,3 +224,14 @@ def test_memory_breakdown_end_to_end(tmp_path, monkeypatch, capsys):
     assert "mem_reserved_update" in metrics[-1] and metrics[-1]["seq_len_max"] >= metrics[-1]["decode_steps_max"]
     memory_main([str(run)])
     assert "AdamW state" in capsys.readouterr().out
+
+
+def test_reuse_epoch0_logprobs_end_to_end(tmp_path, monkeypatch):
+    """O1 on a full CPU run: no old_logprobs phase anywhere, entropy still logged, summary and the
+    time accounting still complete (the missing phase is NaN in phase_time_s, like ref_logprobs)."""
+    run, metrics, summary = run_main(tmp_path, monkeypatch, "parallel.reuse_epoch0_logprobs=true",
+                                     "grpo.kl_coef=0.0", "parallel.micro_batch_seqs=3", steps=3, name="o1")
+    assert all("t_old_logprobs" not in m for m in metrics)
+    assert all("entropy" in m and m["clip_frac"] == 0.0 for m in metrics)
+    assert math.isnan(summary["phase_time_s"]["old_logprobs"])
+    assert summary["time_accounting"]["residual_frac"] < 0.5

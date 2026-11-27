@@ -116,7 +116,7 @@ Last updated: Nov 26, 2026.
 | `fmha_cutlassB` (attention backward) | 2.1% | 576 | 800 µs | update |
 
 **Open hypotheses** (to verify before fixing):
-- **H1 🔍 Weights re-converted to fp16 on every token step.** About 225 fp32→fp16 copies per token step, at ~30 µs each, which is the time to convert one of the large weight matrices. Autocast's weight cache (on by default) should make this happen once per rollout, not once per token. If confirmed, this costs ~4–7 ms per token step, roughly 20% of generation.
+- **H1 🔍 (strongly supported by the profiler figures: casts are 43% of rollout's GPU time, ~12.8 ms per token step) Weights re-converted to fp16 on every token step.** About 225 fp32→fp16 copies per token step, at ~30 µs each, which is the time to convert one of the large weight matrices. Autocast's weight cache (on by default) should make this happen once per rollout, not once per token. If confirmed, this costs ~4–7 ms per token step, roughly 20% of generation.
   - **How to verify:** an 8-step profile with `record_shapes` (are the copy inputs weight-shaped?), or a CPU experiment with a tiny Qwen-style model counting casts per generated token.
 - **H2 🔍 The attention kernel is a poor fit for one-token-at-a-time decoding.** It takes 228 µs per call (averaged with the update's larger calls). A different scaled-dot-product-attention backend during generation only might be cheaper. Results are the same up to floating-point rounding.
 - **H3 Top-p sampling over the full 152k vocabulary,** with a sort plus several full-vocabulary elementwise ops every token step. This is part of the algorithm (top_p 0.9, top_k 0), so it stays. It is reported as a fixed cost.
@@ -124,16 +124,25 @@ Last updated: Nov 26, 2026.
 **Profiler figures** (`prof_1gpu`, rank 0, one profiled step; regenerate with the commands in §7):
 
 ![GPU busy vs idle per phase](figures/prof_1gpu_rank0_gpu_busy_by_phase.png)
-*Per step: the GPU-busy part of each phase vs time the GPU waits. Under the profiler, rollout shows 56% busy because the profiler slows the CPU side; in timing runs it is ~90%. old_logprobs and update are 94–95% busy.*
+*Per step: rollout 13.44 s wall with 7.6 s of GPU work (56% busy under the profiler; ~90% in a timing run, where rollout takes 8.3 s). old_logprobs 0.93 s at 95%, update 2.59 s at 94%. Reward is CPU-only (0.22 s).*
 
 ![GPU time by kernel type](figures/prof_1gpu_rank0_kernel_time_by_type.png)
-*Per step: GPU kernel time per phase, split by kernel type. In rollout, the actual matrix math (GEMM) is a minority; casts (H1), attention (H2) and sampling work (H3) take most of it.*
+*Per step: of rollout's 7.53 s of GPU work, **dtype casts / copies take ~3.25 s (43%)**, more than the actual matrix math (GEMM ~1.05 s) and attention (~1.35 s) together. Then elementwise ~0.8 s, sort/scan for top-p sampling ~0.55 s, other ~0.5 s. In the update, casts are a small part (~0.3 s of 2.42 s). This strongly supports H1.*
 
 ![Kernel durations per phase](figures/prof_1gpu_rank0_kernel_durations.png)
-*Kernel duration distribution: rollout runs ~372k mostly tiny kernels per step (~20 µs); the update runs fewer, larger ones (~47 µs).*
+*Kernel durations over the 2 profiled steps: rollout runs ~372k kernels per step with a **median of 4 µs** (mean 20 µs, pulled up by the casts and attention). Kernels that short are on the order of a kernel launch itself. old_logprobs (~18k per step) and update (~52k per step) have a median of 16 µs.*
 
 ![One training step on the GPU](figures/prof_1gpu_rank0_step_timeline.png)
-*One step over time. Top: GPU busy % with the phases marked. Bottom: allocated vs reserved memory, showing the fragmentation gap (B3) and the update's activation peak.*
+*One profiled step (ProfilerStep#3). **Top:**
+- Prefill (the first ~0.25 s) runs at 100%.
+- During decoding, busy % rises steadily from ~45% to ~65%: the attention work per token grows with the context length while the per-token CPU/launch cost stays the same. So the early tokens are the most overhead-bound.
+- old_logprobs and update run at 90–100%, with 12 dips at the micro-batch boundaries.
+
+**Bottom:**
+- Allocated memory is ~7.5 GB during rollout (the KV cache grows slowly).
+- old_logprobs shows a sawtooth of 12 micro-batches (6–7.7 GB).
+- The update shows 12 activation peaks of ~16.3 GB.
+- Reserved memory is flat at 21.4 GB this early in the run; `unopt_1gpu_t50` shows it grows to 33.1 GB by step 50 (B3).*
 
 ### U1 `old_logprobs` is redundant
 - **What it is.** 0.94 s per step: a no-grad forward over 48 × ~537 positions, 95% GPU busy.
@@ -195,10 +204,23 @@ Last updated: Nov 26, 2026.
 - **S3. Amdahl's law.** Generation (~70% of a 1-GPU step) doesn't scale, so the best possible at 2 GPUs is about 1/(0.70 + 0.30/2) ≈ 1.18×. We measured slightly better (1.26×) because generation did shrink a little.
 - **Prediction for 4 GPUs (strong):** ~7.4 s + 3.5/4 + ~0.4 s ≈ 8.7 s per step, so ~1.3× and ~33% efficiency.
 - **Weak scaling works** because each GPU keeps a full 48-sequence batch. Generation's fixed per-token cost is shared over twice the prompts.
-- **Profiler figures at 2 GPUs** (`prof_2gpu`, ranks 0 and 1): compare the two step timelines to see where the faster rank waits.
+- **Where the faster GPU waits** (`prof_2gpu`, one profiled step; tracker M4.7, answered):
+
+  | | rank 0 | rank 1 |
+  |---|---|---|
+  | rollout (wall, profiled) | 13.30 s, 37% busy | **15.83 s**, 32% busy |
+  | old_logprobs | 0.47 s | 0.52 s |
+  | update | **4.00 s**, of which **~2.7 s in the NCCL all-reduce** | 1.42 s |
+
+  - **Rank 1 generated ~2.5 s longer** (its longest answer ran longer).
+  - **Rank 0 finished first, entered the update, and spent ~2.7 s inside the gradient all-reduce kernel waiting for rank 1.** The NCCL kernel spins while it waits, so the profiler counts that wait as "GPU busy" (98%).
+  - **The wait lands in the update's all-reduce,** not in old_logprobs as first suspected. This is the straggler signature from plan §7.
+  - **The all-reduce itself is short:** rank 1 arrives last and its whole update takes only 1.42 s. On NVLink, communication is not the bottleneck; waiting for the slower GPU's generation is.
 
   ![2 GPUs, rank 0](figures/prof_2gpu_rank0_step_timeline.png)
   ![2 GPUs, rank 1](figures/prof_2gpu_rank1_step_timeline.png)
+  ![2 GPUs, rank 0, GPU time by kernel type](figures/prof_2gpu_rank0_kernel_time_by_type.png)
+  *Rank 0's update is dominated by the NCCL kernel (green), which is waiting time. Per-GPU rollout GPU work drops from 7.53 s (48 sequences) to 4.84 s (24 sequences), yet the rollout's wall time barely changes: per-token overhead, not batch size, sets generation time.*
 - **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. It will be measured with `profile_report` on `prof_2gpu` (NCCL time) and the all-reduce benchmark.
 
 ---
@@ -212,7 +234,7 @@ Rules for every fix:
 
 | ID | Bottleneck | Fix | Expected 1-GPU gain | Effect on multi-GPU scaling | Exact? | Status | Result |
 |---|---|---|---|---|---|---|---|
-| O1 | U1 redundant `old_logprobs` | reuse the update forward's log-probs; entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes | 💡 | – |
+| O1 | U1 redundant `old_logprobs` | `parallel.reuse_epoch0_logprobs: true`: the old log-probs are the update's first forward (detached); entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes (CPU test: identical loss, gradient norm, parameters, ratio, clip, approx KL, entropy at 1 and 2 epochs) | 🛠️ implemented; awaiting the 50-step timing run | – |
 | O2 | H1 weight re-cast per token | find out why autocast's cache misses inside `generate()`, then avoid the repeated casts | up to ~20% of rollout | **better speedup**: it shrinks the part that doesn't scale | yes | 🔍 | – |
 | O3 | H2 attention kernel in decoding | choose a different attention backend only during generation; benchmark | part of 14% | better speedup | up to rounding | 🔍 | – |
 | O4 | B3 fragmentation + U2 small micro-batches | `expandable_segments:True`, then micro-batch 8 | a few %, steadier steps | neutral | yes | 💡 | – |
@@ -239,10 +261,11 @@ Model, with G = generation (doesn't scale) and U = the rest (scales):
 - **Large traces are slow to read:** an 8-step trace holds millions of events, and `json.load` needs minutes and ~5–10× the file size in RAM. Run it on a compute node (`srun -p short --mem=32G ...`). The report is saved to `profile_report_rank<r>.json`, so it only runs once.
 - **Regenerating the figures** (one trace load per command; writes the PNGs straight into `docs/figures/`):
   ```bash
-  srun -p short --cpus-per-task=2 --mem=32G --time=00:45:00 bash -c '
+  # double quotes: $ENV must be expanded by the login shell (it is not exported to the compute node)
+  srun -p short --cpus-per-task=2 --mem=32G --time=00:45:00 bash -c "
     $ENV/bin/python -m analysis.profile_plots runs/prof_1gpu --out docs/figures &&
     $ENV/bin/python -m analysis.profile_plots runs/prof_2gpu --out docs/figures &&
-    $ENV/bin/python -m analysis.profile_plots runs/prof_2gpu --rank 1 --out docs/figures'
+    $ENV/bin/python -m analysis.profile_plots runs/prof_2gpu --rank 1 --out docs/figures"
   ```
 
 ---

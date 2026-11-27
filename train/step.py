@@ -3,6 +3,12 @@
 Phases (each CUDA-synchronized and labelled grpo/<phase> for torch.profiler):
   prep -> rollout -> old_logprobs -> ref_logprobs -> reward -> update
 
+parallel.reuse_epoch0_logprobs (O1): skip the old_logprobs phase. The rollout policy's log-probs are taken
+from the update's own first forward (detached), per micro-batch, and reused by later PPO epochs. Exact:
+before the first optimizer step the update runs the same weights on the same sequences (no dropout in
+Qwen2.5), so the separate no-grad pass computes the same numbers. With ppo_epochs = 1 the ratio is then
+exactly 1 and the gradient is A * grad(log pi), as before. Entropy moves into that first forward.
+
 Micro-batching (parallel.micro_batch_seqs = m > 0): the B*K rollout sequences are processed m at a
 time in the logprob passes and in every PPO epoch. Each epoch is still ONE optimizer step: micro-batch
 losses are -sum(per_response)/N_rank, so they add up to the full-batch loss, and gradients accumulate.
@@ -62,7 +68,6 @@ def check_unimplemented(cfg) -> None:
     """Fail early on options whose implementation lands in a later milestone."""
     todo = {
         "memory.chunked_logprobs": (cfg.memory.chunked_logprobs, "P3 (Nov 15)"),
-        "parallel.reuse_epoch0_logprobs": (cfg.parallel.reuse_epoch0_logprobs, "O1 (optional)"),
         "parallel.length_aware": (cfg.parallel.length_aware, "S2 (stretch)"),
     }
     on = [f"{k} ({m})" for k, (v, m) in todo.items() if v]
@@ -119,27 +124,30 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
         n_rows = gens.shape[0]                                # B * K sequences on this rank
         slices = micro_slices(n_rows, cfg.parallel.micro_batch_seqs)
 
-        # ---- old-policy logprobs (redundant with PPO epoch 0: kept on purpose for the baseline) ----
+        # ---- old-policy logprobs (redundant with PPO epoch 0: skipped when reuse_epoch0_logprobs) ----
         # the same log_softmax also gives the policy entropy over the response tokens (no extra pass);
         # minimal level (overhead baseline) skips the entropy diagnostic entirely
         with_entropy = timed
-        with phase("old_logprobs"):
-            ctx.policy.eval()
-            lp_parts, ent_parts = [], []
-            with torch.no_grad():
-                for sl in slices:
-                    with autocast():
-                        logits = ctx.policy(gens[sl], attention_mask=attn_mask[sl], use_cache=False).logits
-                    if with_entropy:
-                        lp, ent = token_logprobs_and_entropy(logits, labels[sl])
-                        ent_parts.append(ent)
-                    else:
-                        lp = token_logprobs(logits, labels[sl])
-                    lp_parts.append(lp)
-                    del logits
-            logprobs_old = torch.cat(lp_parts).view(B, K, -1)
-            entropy = torch.cat(ent_parts) if with_entropy else None
-            ctx.policy.train()
+        reuse_old = cfg.parallel.reuse_epoch0_logprobs
+        logprobs_old, entropy = None, None
+        if not reuse_old:
+            with phase("old_logprobs"):
+                ctx.policy.eval()
+                lp_parts, ent_parts = [], []
+                with torch.no_grad():
+                    for sl in slices:
+                        with autocast():
+                            logits = ctx.policy(gens[sl], attention_mask=attn_mask[sl], use_cache=False).logits
+                        if with_entropy:
+                            lp, ent = token_logprobs_and_entropy(logits, labels[sl])
+                            ent_parts.append(ent)
+                        else:
+                            lp = token_logprobs(logits, labels[sl])
+                        lp_parts.append(lp)
+                        del logits
+                logprobs_old = torch.cat(lp_parts).view(B, K, -1)
+                entropy = torch.cat(ent_parts) if with_entropy else None
+                ctx.policy.train()
 
         # ---- reference logprobs (skipped without a KL term: no reference model is loaded) ----
         logprobs_ref = None
@@ -173,7 +181,9 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
         for grp in ctx.optimizer.param_groups:
             grp["lr"] = lr
         loss_sum, norms, skipped = 0.0, [], 0
-        lp_old_rows = logprobs_old.view(n_rows, -1)
+        lp_old_rows = logprobs_old.view(n_rows, -1) if logprobs_old is not None else None
+        reused_old = [None] * len(slices)    # reuse_epoch0_logprobs: epoch-0 log-probs per micro-batch
+        ent_parts = []
         lp_ref_rows = logprobs_ref.view(n_rows, -1) if logprobs_ref is not None else None
 
         def ref_slice(sl):
@@ -191,8 +201,15 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
                         with autocast():
                             logits = ctx.policy(gens[sl], attention_mask=attn_mask[sl], use_cache=False).logits
                         logprobs_new = token_logprobs(logits, labels[sl])
+                        if reuse_old and epoch == 0:
+                            # old-policy log-probs = this forward, before any optimizer step (exact)
+                            reused_old[j] = logprobs_new.detach()
+                            if with_entropy:            # the diagnostic the skipped pass used to compute
+                                _, ent = token_logprobs_and_entropy(logits.detach(), labels[sl])
+                                ent_parts.append(ent)
+                        lp_old_mb = reused_old[j] if reuse_old else lp_old_rows[sl]
                         del logits
-                        per_resp = grpo_per_response(logprobs_new, lp_old_rows[sl], ref_slice(sl), adv[sl],
+                        per_resp = grpo_per_response(logprobs_new, lp_old_mb, ref_slice(sl), adv[sl],
                                                      valid_rows[sl], g.clip_range, g.kl_coef)
                         # one slice: exactly the reference's -mean; several: shares of the same mean
                         loss_mb = -per_resp.mean() if len(slices) == 1 else -per_resp.sum() / n_rows
@@ -200,7 +217,7 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
                     loss = loss + loss_mb.detach()
                     if last_epoch:
                         ppo_stats = add_stats(ppo_stats, grpo_loss_stats(
-                            logprobs_new.detach(), lp_old_rows[sl], ref_slice(sl), adv[sl],
+                            logprobs_new.detach(), lp_old_mb, ref_slice(sl), adv[sl],
                             valid_rows[sl], g.clip_range))
 
                 ctx.scaler.unscale_(ctx.optimizer)
@@ -217,6 +234,8 @@ def grpo_step(ctx: StepContext, prompts: list[str], answers: list[str], step: in
                     skipped += 1
 
     t_step = step_timer.elapsed
+    if reuse_old and with_entropy:
+        entropy = torch.cat(ent_parts)
 
     # ---- metrics (outside timed region) ----
     resp_mask, is_eos = masks.resp_mask, masks.is_eos

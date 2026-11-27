@@ -77,7 +77,7 @@ class ParallelCfg:
     comm_hook: str = "none"      # none | fp16
     micro_batch_seqs: int = 0
     length_aware: bool = False
-    reuse_epoch0_logprobs: bool = False
+    reuse_epoch0_logprobs: bool = False   # O1: no separate old_logprobs pass (train/step.py)
 
 
 @dataclass
