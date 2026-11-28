@@ -1,0 +1,42 @@
+# OPTIMIZED pipeline for the strong-scaling study (Nov 27): baseline_g12.yaml + the kept optimizations.
+#   Everything that defines WHAT is computed (batch, algorithm, schedule, eval) is identical to
+#   baseline_g12.yaml; only HOW a step runs differs, so accuracy must match the baseline within noise.
+#   Kept (docs/BOTTLENECK_ANALYSIS.md section 6, same-node 50-step runs, job 12203448):
+#     O1 parallel.reuse_epoch0_logprobs  exact      11.8 -> 11.0 s/step (runs/o1_1gpu_t50)
+#     O2 parallel.fp16_kv_cache          bit-exact  11.3 -> 10.7 s/step on top of O1
+#   Dropped: O3 parallel.generate_sdpa=math (0.79x). Not attempted: O4-O7.
+#   1 GPU:  python -m train.train --config configs/experiments/optimized_g12.yaml
+#   N GPUs: torchrun --standalone --nproc_per_node=N -m train.train --config configs/experiments/optimized_g12.yaml
+# Keep the non-parallel sections below in sync with baseline_g12.yaml (tests/test_config.py checks it).
+grpo:
+  global_batch_size: 12  # prompts per step over all GPUs; batch_size (per GPU) = 12 / N
+  kl_coef: 0.0           # no KL penalty and no reference model (approved Nov 19; as in DAPO / Open-Reasoner-Zero).
+                         # The k3 KL term caused the early loss blow-ups; dropping it also saves ~1 GB and one
+                         # forward pass per step. Same setting on every GPU count. base.yaml keeps 0.005 (parity).
+  ppo_epochs: 1          # one update per batch of rollouts (on-policy: ratio = 1, the PPO clip never activates).
+                         # The 4-epoch pilots drifted (clip fraction 0.2-0.3) and blew up; 1 epoch also cuts the
+                         # update phase ~4x (step 18.6 s -> 11.5 s). Approved Nov 20.
+  format_reward: 0.25    # format weight (reference 1.0; correct answer = 2.0). 0.25 kept entropy and format stable;
+                         # 0 reached the same accuracy but entropy rose late in the run (runs/fmt0.0_ep1). Approved Nov 20.
+optim:
+  lr: 2.0e-6             # reference 1e-5. Pilots: 1e-5 and 3e-6 blew up (entropy 2-3.5) once lr passed ~2-2.5e-6
+  min_lr: 2.0e-7         # (runs/pilot_lr*). Approved Nov 20.
+parallel:
+  micro_batch_seqs: 4    # 48 sequences on 1 GPU in 12 micro-batches of 4. Calibrated Nov 19: micro 4 = 19.7 s/step,
+                         # peak 17.3 GB (runs/cal_g12_m4); micro 8 = 19.0 s/step but peak 25.6 GB with allocator OOM
+                         # retries (runs/cal_g12_m8). 4 also divides the per-GPU load at 1-4 GPUs (48/24/16/12).
+  reuse_epoch0_logprobs: true   # O1: old log-probs from the update's first forward (exact with ppo_epochs 1)
+  fp16_kv_cache: true           # O2: generation KV cache stores fp16 keys, no per-token re-cast (bit-exact)
+run:
+  max_steps: 300         # 3,600 prompts; ~58 min of training on 1 GPU (runs/fmt0.25_ep1, the 1-GPU baseline)
+  save_every: 0          # only ckpt_final
+  save_final: true       # ckpt_final, for eval.evaluate
+  log: essential         # metrics.jsonl: training signals, loss and timing only (summary.json stays complete)
+  samples_every: 0       # no samples.jsonl
+  tensorboard: false     # live view: tail the console log; PNGs from analysis/curves.py afterwards
+eval:
+  every: 25              # 200 GSM8K test problems, greedy, every 25 steps
+  n_problems: 200
+  batch_size: 32
+  at_start: true
+  final_full: true       # plus all 1,319 problems at the end

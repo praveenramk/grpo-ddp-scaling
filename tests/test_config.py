@@ -88,3 +88,16 @@ def test_baseline_g12_sets_global_batch():
     cfg = load_config([os.path.join(CFG_DIR, "experiments", "baseline_g12.yaml")])
     assert cfg.grpo.global_batch_size == 12 and cfg.grpo.kl_coef == 0.0
     assert to_dict(load_config())["grpo"]["global_batch_size"] == 0   # base keeps per-GPU batches
+
+
+def test_optimized_config_differs_from_baseline_only_in_kept_flags():
+    """optimized_g12 = baseline_g12 + O1 + O2: what is computed must be identical (strong-scaling showcase)."""
+    from train.config import load_config, to_dict
+    base = to_dict(load_config([os.path.join(CFG_DIR, "experiments", "baseline_g12.yaml")]))
+    opt = to_dict(load_config([os.path.join(CFG_DIR, "experiments", "optimized_g12.yaml")]))
+    for sec in base:
+        if sec != "parallel":
+            assert opt[sec] == base[sec], sec
+    diff = {k for k in base["parallel"] if base["parallel"][k] != opt["parallel"][k]}
+    assert diff == {"reuse_epoch0_logprobs", "fp16_kv_cache"}
+    assert opt["parallel"]["reuse_epoch0_logprobs"] and opt["parallel"]["fp16_kv_cache"]

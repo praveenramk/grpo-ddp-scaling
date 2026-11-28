@@ -18,11 +18,11 @@ Last updated: Nov 27, 2026.
 | B1 | Logging I/O on NFS: 82% of each iteration (§2) | time accounting, `cal_g12_m4` | single-file event writer + background I/O thread + `run.log: essential` | yes | ✅ iteration 109 s → 19.2 s; log 81.9% → 0.0% |
 | B2 | 4 PPO epochs: update 51–53% of the step (§2) | `pilot_lr*`, `fmt*_ep1` | `ppo_epochs: 1` (approved algorithm change, part of the baseline) | no (approved) | ✅ step 18.6 s → 11.5 s; accuracy 14.5% → 48.4% |
 | B3 | Allocator fragmentation, OOM retries (§2, §4) | reserved 33.1 GB vs peak 17.7 GB | `empty_cache()` after eval (done); `expandable_segments` (O4) | yes | partial; O4 not attempted |
-| G1/H1 | Generation 70% of the step; 43% of its GPU time in fp32→fp16 casts (§3) | `prof_1gpu`; CPU diagnosis Nov 27: fp32 **key cache** re-cast every token | **O2** `parallel.fp16_kv_cache` | yes, bit-exact | 🛠️ **[pending: `opt_variants`]** |
-| H2 | Attention kernel in one-token decoding (§3) | `fmha_cutlassF` 14% of GPU time | **O3** `parallel.generate_sdpa: math` | up to rounding | 🛠️ **[pending: `opt_variants`]** |
+| G1/H1 | Generation 70% of the step; 43% of its GPU time in fp32→fp16 casts (§3) | `prof_1gpu`; CPU diagnosis Nov 27: fp32 **key cache** re-cast every token | **O2** `parallel.fp16_kv_cache` | yes, bit-exact | ✅ **kept**: 11.3 → 10.7 s/step (1.06×), rollout 761 → 885 tok/s (`opt_variants` job 12203448) |
+| H2 | Attention kernel in one-token decoding (§3) | `fmha_cutlassF` 14% of GPU time | **O3** `parallel.generate_sdpa: math` | up to rounding | ⛔ **dropped**: 11.3 → 14.4 s/step (0.79×); with O2 12.7 s (`opt_variants` job 12203448) |
 | U1 | Redundant `old_logprobs` pass: 8% (§3) | with 1 epoch it equals the update's first forward | **O1** `parallel.reuse_epoch0_logprobs` | yes | ✅ 11.8 → 11.0 s/step (−6.8%), `o1_1gpu_t50` |
 | S2 | Straggler at 2 GPUs: faster rank waits ~2.7 s in the all-reduce (§5) | `prof_2gpu`, imbalance 1.11 | none (O6 length-aware assignment, optional) | – | reported, not fixed |
-| C | Communication (§5) | one ~1.98 GB fp32 all-reduce per step on NVLink | none needed (O7 not attempted) | – | **[pending: all-reduce benchmark]** |
+| C | Communication (§5) | one ~1.98 GB fp32 all-reduce per step on NVLink | none needed (O7 not attempted) | – | ✅ measured: all fp32 gradients 48.1 ms at 41 GB/s bus bandwidth = **0.5% of the 9.2 s 2-GPU step**, vs ~2.7 s of straggler wait (job 12203448) |
 | G1 | Per-token launch overhead: ~1,470 kernels per token, median 4 µs (§3) | `prof_1gpu` | O5 static cache + CUDA graphs | yes | not attempted (out of scope, plan §8) |
 
 **Headline numbers, unoptimized vs optimized** (optimized = baseline + kept fixes; filled from `analysis/plots.py` → `docs/figures/report/summary_table.md`):
@@ -31,6 +31,7 @@ Last updated: Nov 27, 2026.
 |---|---|---|---|---|
 | Unoptimized (`fmt0.25_ep1`, `base_2gpu`, `weak_2gpu`) | 11.5 s | 9.2 s, 1.26–1.31×, 63–65% | 93–97% | 48.4% / 46.9% (parity) |
 | + O1 only (`o1_1gpu_t50`, 50 steps) | 11.0 s | – | – | – |
+| + O1 + O2, 50 steps (job 12203448; same-node O1 control 11.3 s) | 10.7 s | – | – | – |
 | Optimized (B2.5 final runs) | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** |
 
 **The trade-off the multi-GPU results show:** a fix that shrinks the part that already scales (O1) makes every GPU count faster but lowers the 2-GPU speedup. A fix that shrinks generation (O2, O3) improves both (Amdahl, §6).
@@ -252,7 +253,17 @@ Last updated: Nov 27, 2026.
   ![2 GPUs, rank 1](figures/prof_2gpu_rank1_step_timeline.png)
   ![2 GPUs, rank 0, GPU time by kernel type](figures/prof_2gpu_rank0_kernel_time_by_type.png)
   *Rank 0's update is dominated by the NCCL kernel (green), which is waiting time. Per-GPU rollout GPU work drops from 7.53 s (48 sequences) to 4.84 s (24 sequences), yet the rollout's wall time barely changes: per-token overhead, not batch size, sets generation time.*
-- **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. The profile above shows the NCCL time is mostly waiting; the pure transfer time comes from `bench/allreduce_bench.py` (**[pending: `opt_variants` job]**).
+- **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. The profile above shows the NCCL time is mostly waiting. The pure transfer cost (`bench/allreduce_bench.py`, 2 × V100-SXM2, job 12203448, 20 iterations after 5 warm-up):
+
+  | Message | fp32 | fp16 |
+  |---|---|---|
+  | 1 MB | 0.06 ms (17 GB/s) | 0.05 ms (20 GB/s) |
+  | 25 MB (one DDP bucket) | 0.77 ms (34 GB/s) | 0.74 ms (35 GB/s) |
+  | 1,885 MB (all fp32 gradients) | **48.1 ms (41 GB/s)** | 48.2 ms (41 GB/s) |
+
+  - **One full gradient all-reduce costs 48 ms, 0.5% of the 9.2 s step.** The faster rank's ~2.7 s inside the all-reduce is therefore ~98% waiting.
+  - Bus bandwidth saturates at ~41 GB/s from ~1 GB up; small messages are latency-bound (1 MB: 17 GB/s). DDP's 25 MB buckets already run at ~34 GB/s.
+  - **fp16 compression (P5) would save ~22 ms per step** (half the bytes at the same bandwidth), about 0.2%. Bucket-size tuning (P4) has a similar ceiling. Both stay unattempted: there is nothing to win.
 
 ---
 
@@ -265,9 +276,9 @@ Rules for every fix:
 
 | ID | Bottleneck | Fix | Expected 1-GPU gain | Effect on multi-GPU scaling | Exact? | Status | Result |
 |---|---|---|---|---|---|---|---|
-| O1 | U1 redundant `old_logprobs` | `parallel.reuse_epoch0_logprobs: true`: the old log-probs are the update's first forward (detached); entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes (CPU test: identical loss, gradient norm, parameters, ratio, clip, approx KL, entropy at 1 and 2 epochs) | ✅ measured (`o1_1gpu_t50`) | **11.8 → 11.0 s/step (−0.8 s, −6.8%)**. `old_logprobs` 8% → 0%; update 2.5 → 2.7 s (+9%, the entropy diagnostic is now an extra log_softmax inside the update); rollout unchanged (8.3 vs 8.1 s); peak memory 17.7 → 17.6 GB; reward, format and accuracy within noise |
-| O2 | H1 fp32 key cache re-cast every token | `parallel.fp16_kv_cache: true`: the generation cache stores keys in fp16, so each key is cast once when written instead of the whole cache every token (`train/rollout.py::make_half_kv_cache`) | most of the key-cache cast time (part of rollout's 43% in casts); the KV head repeat copies remain | **better speedup**: it shrinks the part that doesn't scale | **yes, bit-exact** (CPU test: identical tokens and logits under fp16 autocast) | 🛠️ implemented; timing run in `opt_variants.sbatch` | – |
-| O3 | H2 attention kernel in decoding | `parallel.generate_sdpa: math`: PyTorch's math attention during generation only (V100 has no flash kernel; the default is memory-efficient) | part of 14% | better speedup | up to rounding | 🛠️ implemented; timing run in `opt_variants.sbatch` | – |
+| O1 | U1 redundant `old_logprobs` | `parallel.reuse_epoch0_logprobs: true`: the old log-probs are the update's first forward (detached); entropy from the same logits | −0.94 s (−8%) | slightly lower speedup: it shrinks a part that already scales | yes (CPU test: identical loss, gradient norm, parameters, ratio, clip, approx KL, entropy at 1 and 2 epochs) | ✅ kept (`o1_1gpu_t50`; same-node control in job 12203448: 11.3 s) | **11.8 → 11.0 s/step (−0.8 s, −6.8%)**. `old_logprobs` 8% → 0%; update 2.5 → 2.7 s (+9%, the entropy diagnostic is now an extra log_softmax inside the update); rollout unchanged (8.3 vs 8.1 s); peak memory 17.7 → 17.6 GB; reward, format and accuracy within noise |
+| O2 | H1 fp32 key cache re-cast every token | `parallel.fp16_kv_cache: true`: the generation cache stores keys in fp16, so each key is cast once when written instead of the whole cache every token (`train/rollout.py::make_half_kv_cache`) | most of the key-cache cast time (part of rollout's 43% in casts); the KV head repeat copies remain | **better speedup**: it shrinks the part that doesn't scale | **yes, bit-exact** (CPU test: identical tokens and logits under fp16 autocast) | ✅ **kept** | Same-node 50-step runs (job 12203448): **11.3 → 10.7 s/step (1.06×)**; rollout 8.5 → 7.8 s, 761 → 885 rollout tok/s. Smaller than the 43% cast share suggested: generation is also bound by the CPU launching ~1,470 kernels per token, so removing GPU work only helps where the GPU was the critical path |
+| O3 | H2 attention kernel in decoding | `parallel.generate_sdpa: math`: PyTorch's math attention during generation only (V100 has no flash kernel; the default is memory-efficient) | part of 14% | better speedup | up to rounding | ⛔ **dropped** | **11.3 → 14.4 s/step (0.79×)**, rollout 761 → 565 tok/s; with O2: 12.7 s. The math kernel is slower than memory-efficient attention for one-token decoding with a growing cache (job 12203448) |
 | O4 | B3 fragmentation + U2 small micro-batches | `expandable_segments:True`, then micro-batch 8 | a few %, steadier steps | neutral | yes | 💡 | – |
 | O5 | G1 per-token overhead (~1,470 kernels per token) | static KV cache + CUDA graphs / `torch.compile` | largest (rollout several-fold) | better speedup | yes | 💡 needs approval: plan §8 lists it as out of scope, and it may not work on V100 + PyTorch 2.14 | – |
 | O6 | S2 rank imbalance at 2+ GPUs | length-aware prompt assignment (plan S2) | 0 on 1 GPU; up to ~10% at 2 GPUs | better | yes | 💡 optional | – |
