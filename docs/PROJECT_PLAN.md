@@ -57,7 +57,7 @@ Rules for the code:
 
 - One process per GPU. Each rank owns its prompts end to end: generate, score, train. The only cross-GPU traffic is the DDP gradient all-reduce and the once-per-step metric reduction.
 - No separate generation process, no weight broadcast, no rollout queue or buffer, no stale-policy (importance) correction.
-- The one allowed overlap is O2 (§8): the CPU reward computation may run while the GPU computes logprobs, because it does not change what is computed.
+- The one allowed overlap is O8 (§8): the CPU reward computation may run while the GPU computes logprobs, because it does not change what is computed.
 
 Why this design fits: a 0.5B policy plus its reference copy fit easily on every GPU; with only 1–4 GPUs, reserving some for generation would starve training; and it is the simplest design that is clearly correct, which keeps the scaling study clean.
 
@@ -354,9 +354,11 @@ Implement in this order. Each item lists what to build, how to measure it, and w
 
 | # | Idea | Build | Measure |
 |---|---|---|---|
-| O1 | Reuse PPO epoch 0 as old logprobs | `parallel.reuse_epoch0_logprobs` — skip phase 3 and take `logprobs_old = logprobs_new.detach()` from epoch 0 (mathematically identical) | Step time saved (~2–3%) |
-| O2 | Overlap CPU reward with GPU work | Decode + grade in a small process pool started right after rollout, while phases 3–4 run on the GPU | `t_reward` hidden behind GPU work |
-| O3 | DDP overhead on 1 GPU | `parallel.force_ddp=true` at N=1 | Cost of the DDP wrapper itself |
+| O1 | Reuse PPO epoch 0 as old logprobs | `parallel.reuse_epoch0_logprobs` — skip phase 3 and take `logprobs_old = logprobs_new.detach()` from epoch 0 (mathematically identical) | Step time saved (measured: 11.8 → 11.0 s, `o1_1gpu_t50`) |
+| O8 | Overlap CPU reward with GPU work | Decode + grade in a small process pool started right after rollout, while phases 3–4 run on the GPU | `t_reward` hidden behind GPU work |
+| O9 | DDP overhead on 1 GPU | `parallel.force_ddp=true` at N=1 | Cost of the DDP wrapper itself |
+
+**Numbering (Nov 27).** O2–O7 are the optimizations found by the bottleneck study and are defined in `docs/BOTTLENECK_ANALYSIS.md` §6 (O2 fp16 KV cache, O3 generation attention backend, O4 `expandable_segments`, O5 static cache + CUDA graphs, O6 length-aware assignment, O7 communication knobs). The two older quick wins above were renumbered from O2/O3 to O8/O9 so every document uses one list.
 
 ### Stretch goals (only after everything above is measured)
 
@@ -398,8 +400,8 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 
 **`scripts/slurm/`** (all `#SBATCH --ntasks=1`, torchrun spawns the workers; export `HF_HOME`, `TOKENIZERS_PARALLELISM=false`, `OMP_NUM_THREADS=$((SLURM_CPUS_PER_TASK / NPROC))`; log `nvidia-smi topo -m` and GPU utilization):
 
-- `train_1gpu.sbatch`, `train_2gpu.sbatch` (default `v100-sxm2:2`; PCIe via `sbatch --gres=gpu:v100-pcie:2`), `train_4gpu.sbatch` (`multigpu`), `prep_cpu.sbatch`, `eval_1gpu.sbatch`, `bench_2gpu.sbatch`.
-- `run_matrix.sh`: inside one 4-GPU allocation, run a list of configs back to back with `CUDA_VISIBLE_DEVICES` subsets (`0`, `0,1`, `0,1,2`, `0,1,2,3`) and matching `--nproc_per_node`, one at a time. Keep each job ≤ 4 hours.
+- `train_1gpu.sbatch`, `train_2gpu.sbatch` (default `v100-sxm2:2`; PCIe via `sbatch --gres=gpu:v100-pcie:2`), `train_4gpu.sbatch` (`multigpu`), `prep_cpu.sbatch`, `eval_1gpu.sbatch`, `parity.sbatch`, `overhead.sbatch`, `opt_variants.sbatch` (optimization timing runs + the all-reduce benchmark, which replaced the planned `bench_2gpu.sbatch`), `cpu_sweep.sbatch` (data-prep worker sweep).
+- `run_matrix.sh` *(not written yet; only needed if `multigpu` is approved)*: inside one 4-GPU allocation, run a list of configs back to back with `CUDA_VISIBLE_DEVICES` subsets (`0`, `0,1`, `0,1,2`, `0,1,2,3`) and matching `--nproc_per_node`, one at a time. Keep each job ≤ 4 hours.
 
 **If `multigpu` access is late:** finish the study at 1–2 GPUs on `gpu-short` (the course asks for 1–4 GPUs "when available") and add the 3–4 GPU runs once access arrives. All runs stay on Explorer V100-SXM2 nodes; any outside rental would be decided together with the professor.
 
@@ -454,7 +456,7 @@ FSDP/ZeRO, multi-node, vLLM/SGLang, CUDA graphs or static KV caches, bf16, flash
 | Tue Nov 17 | 2-GPU DDP on NVLink: strong/weak at N=2, all-reduce bench, bucket size (P4), fp16 hook (P5). **Access check:** if `multigpu` is not approved yet, plan the analysis at 1–2 GPUs and add 3–4 GPUs when access arrives | 2-GPU results logged |
 | Wed–Fri Nov 18–20 | 3–4 GPU scaling matrix (P1), ablations at 4 GPUs, profiler traces at 2 and 4 GPUs on `multigpu` V100s; if access is still pending, deepen the 1–2 GPU analysis instead | 1–4 GPU matrix complete (1–2 GPUs if `multigpu` is pending) |
 | Sat Nov 21 | Quality runs (~200 steps, 1 and 4 GPUs) + GSM8K eval | Accuracy comparable across GPU counts |
-| Sun Nov 22 | Optional/stretch items (O1, O2, S1, S2) if time, then L1 (NVLink vs PCIe) last; reruns of failed configs | — |
+| Sun Nov 22 | Optional/stretch items (O1, O8, S1, S2) if time, then L1 (NVLink vs PCIe) last; reruns of failed configs | — |
 | Mon Nov 23 | `analysis/plots.py`: the seven fixed figures and the summary table (§7) | All report figures generated from logs |
 | Tue Nov 24 | Code freeze, tag `v1.0`, copy `runs/` off `/courses` storage | Results archived; GPU work finished |
 | Nov 25 – Dec 1 | Code review, cleanup, README, report draft | — |

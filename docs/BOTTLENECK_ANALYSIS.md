@@ -58,7 +58,7 @@ Last updated: Nov 27, 2026.
 **Measurement rules** (also in `profiling/timers.py`):
 - Every phase timer calls `torch.cuda.synchronize()` on entry and exit, and reads `time.perf_counter()`.
 - The first 2 steps (warm-up) are excluded from averages.
-- No `.item()` or logging inside timed regions, apart from the one per update the reference also does.
+- No `.item()` or logging inside timed regions beyond what the reference does: the finite check, `loss.item()` and `norm.item()` once per update (at its end), and one CPU-side `.item()` in the reward phase.
 - Every iteration is accounted for: data + step + log + checkpoint + eval + residual. The residual must stay under 2%.
 - **The torch profiler never runs in a timing run.** It slows CPU-heavy phases a lot: rollout takes 8.3 s without it and 13.4 s with it. Times come from unprofiled runs; profiles are used only to see what the GPU does.
 
@@ -177,7 +177,7 @@ Last updated: Nov 27, 2026.
 
 ### U1 `old_logprobs` is redundant
 - **What it is.** 0.94 s per step: a no-grad forward over 48 × ~537 positions, 95% GPU busy.
-- **Why it's redundant.** With 1 update per batch, the update's own forward computes the same log-probs; the ratio is exactly 1. The pass exists because the reference does 4 epochs.
+- **Why it's redundant.** With 1 update per batch, the update's own forward computes the same log-probs, so the ratio is 1 (up to fp16 rounding between the two passes; exactly 1 with O1, where both come from the same forward). The pass exists because the reference does 4 epochs.
 - **It also computes entropy,** a diagnostic only. That would move into the update's forward, computed on detached logits.
 
 ### U2 The update is efficient
@@ -252,7 +252,7 @@ Last updated: Nov 27, 2026.
   ![2 GPUs, rank 1](figures/prof_2gpu_rank1_step_timeline.png)
   ![2 GPUs, rank 0, GPU time by kernel type](figures/prof_2gpu_rank0_kernel_time_by_type.png)
   *Rank 0's update is dominated by the NCCL kernel (green), which is waiting time. Per-GPU rollout GPU work drops from 7.53 s (48 sequences) to 4.84 s (24 sequences), yet the rollout's wall time barely changes: per-token overhead, not batch size, sets generation time.*
-- **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. It will be measured with `profile_report` on `prof_2gpu` (NCCL time) and the all-reduce benchmark.
+- **Communication is small:** one ~2 GB fp32 gradient all-reduce per step over NVLink. The profile above shows the NCCL time is mostly waiting; the pure transfer time comes from `bench/allreduce_bench.py` (**[pending: `opt_variants` job]**).
 
 ---
 

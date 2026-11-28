@@ -361,7 +361,7 @@ Rules (`docs/BOTTLENECK_ANALYSIS.md` §6): each optimization changes how a step 
 
 Trade-off: O1 shrinks a part that already scales, so it makes every GPU count faster but lowers the multi-GPU speedup. O2 and O3 shrink generation, the part that does not scale, so they should improve both. The diagnosis behind O2 (the fp32 key cache, H1), the remaining candidates (O4–O7) and their status are in `docs/BOTTLENECK_ANALYSIS.md` §3 and §6.
 
-Note on naming: `docs/PROJECT_PLAN.md` §8 uses O1–O3 for an older list (O2 = overlap CPU reward, O3 = DDP overhead via `parallel.force_ddp`). This guide and the bottleneck doc use the newer list above.
+Note on naming: O1–O7 are defined in `docs/BOTTLENECK_ANALYSIS.md` §6 and used the same way in every document. The plan's two older quick wins are O8 (overlap the CPU reward) and O9 (DDP overhead via `parallel.force_ddp`), `docs/PROJECT_PLAN.md` §8.
 
 ---
 

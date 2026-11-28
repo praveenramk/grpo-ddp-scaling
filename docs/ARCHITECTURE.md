@@ -2,24 +2,26 @@
 
 How this repo trains Qwen2.5-0.5B-Instruct with GRPO, and how the same code runs on 1 GPU, on 2 GPUs and on 3–4 GPUs. Design decisions come from `docs/PROJECT_PLAN.md`; behavior is ported from `reference/grpo_train_v100.py`.
 
-> **Status (Nov 16).** Built: everything for the 1 GPU and 2 GPU paths, plus the 3–4 GPU path through `train_4gpu.sbatch`, and the three profiling levels (§7), including the torch profiler. Planned: chunked logprobs (P3), the all-reduce benchmark and `run_matrix.sh`. Items marked *(planned)* are not in the code yet.
+> **Status (Nov 27).** Built: the 1, 2 and 3–4 GPU paths (`train_{1,2,4}gpu.sbatch`), the three profiling levels (§7) including the torch profiler, the all-reduce benchmark (`bench/allreduce_bench.py`), the optimization flags O1–O3 (§2, `docs/BOTTLENECK_ANALYSIS.md` §6) and the report figures (`analysis/plots.py`). Planned: chunked logprobs (P3) and `run_matrix.sh`. Items marked *(planned)* are not in the code yet.
+>
+> **Two configurations appear below.** The *reference algorithm* (`configs/base.yaml`, used by the parity check) has a frozen reference model, KL 0.005 and 4 PPO epochs. The *study configuration* (`configs/experiments/baseline_g12.yaml`, every scaling run) has no reference model (`kl_coef: 0`), 1 PPO epoch and 12 prompts × 4 rollouts per step. Measured numbers are from the study configuration unless a section says otherwise.
 
 ---
 
 ## 1. Design in one paragraph
 
-**Collocated, synchronous, on-policy GRPO, scaled with data parallelism.** Each GPU runs one process. That process holds a full copy of the policy, a frozen reference model and its own optimizer. Each step it does everything for its own prompts, in order: generate, score, train. Generation and training use the **same model instance**, so there is no inference engine, no weight transfer and no rollout queue. The only traffic between GPUs is the **DDP gradient all-reduce** during the backward passes, plus **one small metric reduction per step**. Adding GPUs adds prompts processed per step (data parallelism). It never splits the model.
+**Collocated, synchronous, on-policy GRPO, scaled with data parallelism.** Each GPU runs one process. That process holds a full copy of the policy and its own optimizer (plus a frozen reference model only when `kl_coef > 0`, i.e. not in the study configuration). Each step it does everything for its own prompts, in order: generate, score, train. Generation and training use the **same model instance**, so there is no inference engine, no weight transfer and no rollout queue. The only traffic between GPUs is the **DDP gradient all-reduce** during the backward passes, plus **one small metric reduction per step**. Adding GPUs adds prompts processed per step (data parallelism). It never splits the model.
 
 ```mermaid
 flowchart LR
     subgraph Rank["Each GPU = one process (rank)"]
         direction TB
         P["Policy (fp32 weights)<br/>generates AND trains"]
-        R["Reference model (fp16, frozen)"]
+        R["Reference model (fp16, frozen)<br/>only if kl_coef > 0"]
         O["AdamW + GradScaler"]
     end
     D[(Prompt pool<br/>parquet / streamed)] -->|DistributedSampler shard| Rank
-    Rank <-->|"gradient all-reduce (NCCL)<br/>4× per step"| Other["other ranks"]
+    Rank <-->|"gradient all-reduce (NCCL)<br/>1× per PPO epoch: 1× per step (study), 4× (reference)"| Other["other ranks"]
     Rank -->|"metric reduction<br/>1× per step"| L["rank 0 logs<br/>metrics.jsonl, summary.json"]
 ```
 
@@ -29,16 +31,16 @@ flowchart LR
 
 Code: `train/step.py::grpo_step`. Every phase is wrapped in a CUDA-synchronized timer (`profiling/timers.py`) and a `torch.profiler.record_function("grpo/<phase>")` label.
 
-Notation: `B` = prompts per GPU (`grpo.batch_size`, default 1), `K` = rollouts per prompt (4), `P` = padded prompt length, `R` = generated length (≤ `max_new_tokens` = 256), `T = P + R`.
+Notation: `B` = prompts per GPU (`grpo.batch_size`; `base.yaml` default 1, study 12/N), `K` = rollouts per prompt (4), `P` = padded prompt length, `R` = generated length (≤ `max_new_tokens` = 256), `T = P + R`.
 
 | # | Phase | What happens | Where | Main tensors |
 |---|---|---|---|---|
 | 1 | **prep** | Chat template (system prompt + "What is 2+2?" example + question) is applied by the collate; tokenize with **left padding**; move to GPU | CPU → GPU | `input_ids [B, P]`, `prompt_mask [B, P]` |
-| 2 | **rollout** | `policy_core.generate(do_sample, temperature=1.0, top_p=0.9, top_k=0, repetition_penalty=1.0, num_return_sequences=K)` under `no_grad` + fp16 autocast, eval mode. Then the masks are built (below) | GPU | `gens [B·K, T]`; rows `i·K … i·K+K−1` belong to prompt `i` |
+| 2 | **rollout** | `policy_core.generate(do_sample, temperature=1.0, top_p=0.9, top_k=0, repetition_penalty=1.0, num_return_sequences=K)` under `no_grad` + fp16 autocast, eval mode. Then the masks are built (below). Options, generation only: `parallel.fp16_kv_cache` (O2, the KV cache stores fp16 keys instead of fp32, exact) and `parallel.generate_sdpa` (O3, attention kernel) | GPU | `gens [B·K, T]`; rows `i·K … i·K+K−1` belong to prompt `i` |
 | 3 | **old_logprobs** | No-grad forward of the policy → per-token log-probs of the sampled tokens. Skipped with `parallel.reuse_epoch0_logprobs: true` (O1): the update's first forward supplies them, which is exact because no optimizer step has happened yet | GPU | `logprobs_old [B, K, T−1]` |
-| 4 | **ref_logprobs** | No-grad forward of the fp16 reference model | GPU | `logprobs_ref [B, K, T−1]` |
+| 4 | **ref_logprobs** | No-grad forward of the fp16 reference model; only when `kl_coef > 0` (skipped in the study configuration) | GPU | `logprobs_ref [B, K, T−1]` |
 | 5 | **reward** | Decode → format reward + correctness reward → group-relative advantages | CPU | `rewards [B, K]`, `adv [B, K]` |
-| 6 | **update** | `ppo_epochs` (4) × (forward → loss → scaled backward → unscale → clip → scaler step → zero grad) | GPU | gradients, **all-reduced under DDP** |
+| 6 | **update** | `ppo_epochs` (reference 4, study 1) × (forward → loss → scaled backward → unscale → clip → scaler step → zero grad) | GPU | gradients, **all-reduced under DDP** |
 
 ### 2.1 Masks and labels (`train/rollout.py::build_masks`)
 
@@ -97,20 +99,22 @@ In PPO epoch 0, `lp_new == lp_old` and `ratio == 1`, so the first update is a pl
 | Reference weights | fp16 (fp32 in fp32 mode) | `ref_dtype` |
 | Forward passes | `torch.autocast("cuda", float16)`; **never bf16** (V100 = sm_70) | `autocast_ctx` |
 | Loss scaling | `GradScaler(init_scale=1024)`; skips the step if gradients are inf/NaN | `make_scaler` |
-| Optimizer | AdamW, lr 1e-5, weight decay 0.1 only on params with `dim ≥ 2` | `train/step.py::build_optimizer` |
+| Optimizer | AdamW, lr 1e-5 (study: 2e-6), weight decay 0.1 only on params with `dim ≥ 2` | `train/step.py::build_optimizer` |
 | Grad clipping | `clip_grad_norm_(max_norm=0.1)` after unscale | `grpo_step` |
-| LR schedule | linear warm-up for `max(1, int(0.1·max_steps))` steps, then cosine to 1e-6; set once per step | `train/schedule.py` |
+| LR schedule | linear warm-up for `max(1, int(0.1·max_steps))` steps, then cosine to `min_lr` (1e-6; study 2e-7); set once per step; always over `max_steps`, even with `run.stop_after` | `train/schedule.py` |
 | fp32 mode | `--set precision.mode=fp32`: no autocast, scaler disabled, non-finite grad → `optimizer.step()` skipped | |
 
 ### 2.6 One step on a timeline (single GPU, measured baseline)
 
 ```
-t=0                                                                          11.6 s
-|prep|============ rollout 55% ============|old|ref|rew|========= update 36% =========|
-      generate 4 × ≤256 tokens, one          ~5% total   4 PPO epochs: fwd + bwd + step
-      token at a time (overhead-bound)
+t=0                                                                                       11.8 s
+|prep|=================== rollout 70% ===================|old 8%|rew|====== update 21% ======|
+      48 sequences × ≤256 tokens, one token step at a time        1%   12 micro-batches of 4:
+      (253 token steps × 32.7 ms; overhead-bound)                       fwd + bwd, one AdamW step
 ```
-Measured: 1 prompt × 4 rollouts, fp16, `v100-sxm2`. 326 rollout tok/s, 5,982 train tok/s, peak 16.0 GB (`PROJECT_PLAN.md` §12).
+Measured (`runs/unopt_1gpu_t50`, study configuration, fp16, `v100-sxm2`, steps 3–50): 782 rollout tok/s, 7,196 train tok/s, peak 17.7 GB, data wait 0.00%, residual 0.1%. With O1 the `old` phase disappears: 11.0 s (`runs/o1_1gpu_t50`). Where the rollout time goes (kernel launches, the fp32 key cache re-cast every token) is in `docs/BOTTLENECK_ANALYSIS.md` §3.
+
+The reference configuration (1 prompt × 4 rollouts, 4 epochs, with the reference model) measured 11.6 s: rollout 55%, update 36%, peak 16.0 GB (`PROJECT_PLAN.md` §12).
 
 ---
 
@@ -138,12 +142,12 @@ All runs stay on **one node**. Multi-node is out of scope.
 ```mermaid
 flowchart TB
     subgraph GPU0["GPU 0 (python -m train.train, no RANK env var)"]
-        S[prep] --> G[rollout: policy.generate] --> OL[old_logprobs] --> RL[ref_logprobs] --> RW[reward, CPU] --> U["update × 4<br/>local backward, no communication"]
+        S[prep] --> G[rollout: policy.generate] --> OL["old_logprobs<br/>(skipped with O1)"] --> RL["ref_logprobs<br/>(only if kl_coef > 0)"] --> RW[reward, CPU] --> U["update × ppo_epochs (study: 1)<br/>local backward, no communication"]
     end
 ```
 
 - There is no process group and no DDP wrapper, so this is the **true single-GPU baseline** that speedup is measured against (`T_1`).
-- `--set parallel.force_ddp=true` under `torchrun --nproc_per_node=1` wraps the model in DDP anyway. This is how O3 measures the cost of the wrapper itself.
+- `--set parallel.force_ddp=true` under `torchrun --nproc_per_node=1` wraps the model in DDP anyway. This is how O9 (plan §8) measures the cost of the wrapper itself.
 - Seeds: `seed + 0` for Python, torch and CUDA.
 
 ### 3.2 Two GPUs (DDP)
@@ -157,7 +161,7 @@ sequenceDiagram
     R1->>R1: prep, rollout (length L1)
     R0->>R0: old/ref logprobs, reward
     R1->>R1: old/ref logprobs, reward
-    loop 4 PPO epochs
+    loop ppo_epochs (study: 1, reference: 4)
         R0->>R0: forward + loss + backward
         R1->>R1: forward + loss + backward
         R0-->>R1: bucketed gradient all-reduce (NCCL, during backward)
@@ -172,17 +176,17 @@ What each rank does:
 
 1. **Data.** `DistributedSampler(num_replicas=2, rank=r, shuffle=True, seed=0)` gives each rank a disjoint half of the shuffled pool. `set_epoch()` reshuffles each pass. The sampler seed is the **same** on all ranks; only the sampling RNG differs (`seed + rank`), so the two ranks draw different rollouts.
 2. **Rollout.** Each rank generates with `policy.module`, the plain model inside DDP, so generation causes no DDP hooks or communication. The ranks run **independently and finish at different times** because their responses have different lengths.
-3. **Logprobs and reward.** Also local. The old-logprob forward goes through the DDP wrapper under `no_grad`, which sends no gradient traffic.
-4. **Update.** In each PPO epoch's backward, DDP groups gradients into ~25 MB buckets. It starts an NCCL all-reduce for each bucket as soon as that bucket's gradients are ready, overlapping communication with the rest of the backward. That makes **4 gradient synchronizations per step**, each about 494M fp32 values ≈ **2 GB** (≈ 1 GB with `--set parallel.comm_hook=fp16`, P5).
+3. **Logprobs and reward.** Also local. The old-logprob forward goes through the DDP wrapper under `no_grad`, which sends no gradient traffic (with O1 this pass is skipped).
+4. **Update.** In each PPO epoch's backward, DDP groups gradients into ~25 MB buckets. It starts an NCCL all-reduce for each bucket as soon as that bucket's gradients are ready, overlapping communication with the rest of the backward. That makes **one gradient synchronization per PPO epoch: 1 per step in the study configuration** (4 with the reference's 4 epochs), each about 494M fp32 values ≈ **1.98 GB** (≈ 1 GB with `--set parallel.comm_hook=fp16`, P5). Micro-batches before the last run under `no_sync()`, so micro-batching adds no syncs.
 5. **After the all-reduce** every rank holds the same averaged gradient. So `clip_grad_norm_`, the GradScaler's inf check and the AdamW step give the **same result on every rank** without further communication, and the replicas stay identical (checked by `tests/test_step_cpu.py::test_one_step_ddp_two_gloo_ranks`).
 
-**Where the time goes: stragglers.** The first all-reduce in epoch 0 is a barrier. The rank whose rollouts finished first waits there for the slowest rank. Its waiting time shows up as a long NCCL kernel in the profiler (`profiling.level=full`) and in the logs as:
+**Where the time goes: stragglers.** The first gradient all-reduce of the step is a barrier. The rank whose rollouts finished first waits there for the slowest rank. Its waiting time shows up as a long NCCL kernel in the profiler (`profiling.level=full`) and in the logs as:
 
 ```
 rollout_imbalance = max_rank(t_rollout) / mean_rank(t_rollout)      (1.0 = perfectly balanced)
 ```
 
-**Measured** (1 prompt × 4 rollouts per GPU, d1002, NVLink): 6.8 s/step, rollout 79%, update 25%, peak 18.0 GB per GPU. Phase shares can add up to more than 100% because each phase reports its slowest rank.
+**Measured** (study configuration, 6 prompts × 4 rollouts per GPU, NVLink, `runs/base_2gpu`): 9.2 s/step against 11.5–12.0 s on 1 GPU, a 1.26–1.31× speedup (63–65% efficiency), rollout imbalance 1.11, peak 19.4 GB per GPU, same held-out accuracy (46.9% vs 48.4%). Phase shares can add up to more than 100% because each phase reports its slowest rank. In the profile (`runs/prof_2gpu`) the faster rank spends ~2.7 s of its update inside the NCCL all-reduce **waiting** for the slower rank's rollout; the transfer itself is short. Details and the weak-scaling result (93–97%) are in `docs/BOTTLENECK_ANALYSIS.md` §5.
 
 ### 3.3 Three and four GPUs (multigpu partition)
 
@@ -194,11 +198,11 @@ The code path is identical to 2 GPUs; only `nproc_per_node` changes.
  │  torchrun --standalone --nproc_per_node=4 -m train.train             │
  │                                                                      │
  │   rank 0 / GPU 0      rank 1 / GPU 1     rank 2 / GPU 2     rank 3 / GPU 3
- │   policy+ref+Adam     policy+ref+Adam    policy+ref+Adam    policy+ref+Adam
- │   prompts shard 0     shard 1            shard 2            shard 3
+ │   policy+Adam         policy+Adam        policy+Adam        policy+Adam       (+ref if kl_coef > 0)
+ │   3 prompts           3 prompts          3 prompts          3 prompts         (12 / N, study)
  │        │                  │                  │                  │
  │        └──────── NCCL ring/tree all-reduce over NVLink ─────────┘
- │                 (4× per step, ~2 GB fp32 gradients each)
+ │                 (1× per step in the study, ~1.98 GB fp32 gradients)
  └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -207,22 +211,22 @@ The code path is identical to 2 GPUs; only `nproc_per_node` changes.
 - **What changes with N:**
   - **Straggler cost grows.** Each step waits for the slowest of N independent rollouts, so `max(t_rollout)` rises with N even when the mean doesn't.
   - **All-reduce volume per GPU** stays ≈ `2·(N−1)/N × 2 GB` in a ring: 1× at N=2, 1.5× at N=4. Gradient compression (P5) and bucket size (P4) are the knobs.
-  - **Rollouts dominate:** the update phase scales well and generation doesn't, so its share of the step grows with N. The *async ceiling* `t_step / max(t_rollout, t_step − t_rollout)` shrinks accordingly (1 GPU ≈ 1.8×, 2 GPUs ≈ 1.26×).
+  - **Rollouts dominate:** the update phase scales well and generation doesn't, so its share of the step grows with N. The *async ceiling* `t_step / max(t_rollout, t_step − t_rollout)` shrinks accordingly (1.43× on 1 GPU in the study configuration, `runs/unopt_1gpu_t50`).
 - If `multigpu` access is late, the study stops at 1–2 GPUs on `gpu-short`, and 3–4 GPUs are added once access arrives (§9).
 
 ---
 
 ## 4. Batch sizes, scaling modes and what is compared
 
-| Quantity | Formula | Default |
-|---|---|---|
-| Prompts per GPU per step | `B = grpo.batch_size` | 1 |
-| Sequences per GPU per step | `B · K` | 4 |
-| Global prompts per step | `B · N` | N |
-| Gradient syncs per step | `ppo_epochs` | 4 |
+| Quantity | Formula | `base.yaml` | Study (`baseline_g12.yaml`) |
+|---|---|---|---|
+| Prompts per GPU per step | `B = grpo.batch_size` | 1 | 12 / N |
+| Sequences per GPU per step | `B · K` | 4 | 48 / N |
+| Global prompts per step | `B · N` | N | 12 |
+| Gradient syncs per step (N > 1) | `ppo_epochs` | 4 | 1 |
 
-- **Weak scaling** keeps `B` fixed per GPU, so global work grows with N. This is the default configs.
-- **Strong scaling** fixes the **global** prompts per step (8–16) and sets `B = global / N`.
+- **Weak scaling** keeps `B` fixed per GPU, so global work grows with N (`runs/weak_2gpu`: 12 prompts per GPU).
+- **Strong scaling** fixes the **global** prompts per step (12 in the study) and sets `B = global / N` (§4.1).
 - **Speedup and efficiency** (computed in `analysis/`): `S_N = T_1 / T_N` with `T_1` from the best single-GPU configuration, and `E_N = S_N / N`.
 
 Because every rank averages its own per-response losses and DDP averages gradients across ranks, the global loss is the mean over all `B·N·K` responses. The same global batch gives the same objective on any N.
@@ -257,20 +261,24 @@ and stops with an error if N does not divide 12, so a launch can never silently 
 
 ---
 
-## 5. Per-GPU memory (fp16 mode, 1 prompt × 4 rollouts)
+## 5. Per-GPU memory (fp16 mode, study configuration)
+
+Source: `python -m analysis.memory_report runs/unopt_1gpu_t50` (exact sizes from the model and optimizer; transient sizes estimated).
 
 | Item | Size | Lifetime |
 |---|---|---|
-| Policy weights, fp32 | ~2.0 GB | whole run |
-| AdamW moments (2 × fp32) | ~4.0 GB | whole run |
-| Reference weights, fp16 | ~1.0 GB | whole run (not loaded when `kl_coef: 0`) |
-| DDP gradient buckets (DDP only) | ~2.0 GB | whole run |
-| **Resident before any work** | **8.9 GB** | measured, 2 GPUs |
-| KV cache during generation | ~12 KB/token (small) | rollout |
-| Logits `(B·K) × T × 152k`, fp16 + fp32 copy + backward buffers | **~1.75 GB per sequence** | logprob and update phases |
-| Peak | 16.0 GB (1 GPU), 18.0 GB (2 GPUs) of 32 GB | update phase |
+| Policy weights, fp32 | 1.98 GB | whole run |
+| AdamW moments (2 × fp32) | 3.95 GB | whole run |
+| Gradients, fp32 | 1.98 GB | update (DDP keeps gradient buckets of about the same size) |
+| Reference weights, fp16 | ~1.0 GB | not loaded (`kl_coef: 0`) |
+| KV cache during generation (48 sequences) | 0.32 GB | rollout |
+| Autocast's fp16 copy of the weights | 0.99 GB | each forward |
+| Logits of one micro-batch of 4 in the update (fp16 + fp32 + log-softmax) | 3.26 GB | update |
+| Saved activations | ~5.5 GB | update |
+| **Peak allocated** | **17.7 GB** (1 GPU), 19.4 GB (2 GPUs, `runs/base_2gpu`) of 32 GiB (34.1 GB) | update phase |
+| Allocator reserved | 33.1 GB (97%) | fragmentation, see `docs/BOTTLENECK_ANALYSIS.md` B3 |
 
-Logits are the memory wall: 4 prompts × 4 rollouts (16 sequences) ran out of memory on one GPU. Micro-batching (`parallel.micro_batch_seqs`, §4.1) bounds how many sequences' logits exist at once. Dropping the reference model (`kl_coef: 0`) frees about 1 GB more. P3 *(planned)* computes log-probs in chunks of `memory.chunk_tokens` positions so the full logits tensor never exists, which is what allows larger per-GPU batches (P2).
+Logits are the largest transient (152k-token vocabulary). Micro-batching (`parallel.micro_batch_seqs`, §4.1) bounds how many sequences' logits exist at once; without it, 16 sequences already ran out of memory on one GPU in the reference configuration. Memory is not the limit in the study (52% of the GPU at the peak), so P3 *(planned)*, chunked log-probs, was deferred.
 
 ---
 
@@ -279,11 +287,13 @@ Logits are the memory wall: 4 prompts × 4 rollouts (16 sequences) ran out of me
 | Traffic | When | Size | Code |
 |---|---|---|---|
 | Initial parameter broadcast | once, at `DDP(...)` | ~2 GB | `wrap_ddp` |
-| Gradient all-reduce | each PPO epoch's backward (4× per step), bucketed and overlapped | ~2 GB fp32 / ~1 GB with fp16 hook | DDP + `register_comm_hook` |
+| Gradient all-reduce | each PPO epoch's backward (1× per step in the study, 4× in the reference), bucketed and overlapped | ~1.98 GB fp32 / ~1 GB with fp16 hook | DDP + `register_comm_hook` |
 | Metric reduction | once per step, after the step timer stops | ~50 float64 values × 2 all-reduces | `reduce_metrics` |
 | Barrier + destroy | end of run | — | `teardown` |
 
 Nothing else crosses GPUs: no weights during generation, no rollouts, no advantages.
+
+**Measured cost.** In `runs/prof_2gpu` most of the faster rank's NCCL time is waiting for the slower rank, not transfer (§3.2). The pure transfer time per message size comes from `bench/allreduce_bench.py` (2 GPUs, run inside `scripts/slurm/opt_variants.sbatch`; `analysis/plots.py` turns it into `fig4_allreduce.png`).
 
 **Metric reduction rules** (`train/distributed.py::reduce_metrics`):
 - **sum:** token counts (`rollout_tokens`, `train_tokens`) and the raw policy-stat sums `pol_*` (clipped tokens, ratio, approx KL, KL to reference, entropy, per-response pg/KL, token and response counts; `train.loss.stats_to_local`). After the reduction, `train.loss.finalize_stats` divides them by the **global** token/response counts, so `clip_frac`, `ratio_mean`, `approx_kl_old`, `kl_ref`, `entropy`, `pg_loss` and `kl_loss` are token-weighted exactly as on one GPU (a mean of per-rank ratios would not be when response lengths differ).
@@ -319,9 +329,9 @@ All per-step writes go through one background thread (`profiling/async_writer.py
 
 ```
 train/train.py        entry point: config → setup → models → DDP → optimizer → data → loop → summary
-train/step.py         grpo_step (6 phases), build_optimizer, StepContext
-train/rollout.py      generate, build_eos_ids, build_masks, valid_mask_from
-train/logprobs.py     token_logprobs (full); chunked version planned (P3)
+train/step.py         grpo_step (6 phases, O1), build_optimizer, StepContext
+train/rollout.py      generate, GenOptions (O2 fp16 KV cache, O3 attention backend), build_eos_ids, build_masks
+train/logprobs.py     token_logprobs, token_logprobs_and_entropy; chunked version planned (P3)
 train/rewards.py      format / correctness rewards
 train/advantages.py   group-relative advantages
 train/loss.py         PPO-clip + KL loss
@@ -333,8 +343,13 @@ data/                 dataset + prompt template, samplers, prepare (CPU pipeline
 eval/grader.py        shared grading function (rewards and evaluation)
 eval/evaluate.py      greedy GSM8K evaluation of a checkpoint or the base model
 eval/check_accuracy.py  grading-vs-difficulty diagnosis of a run
-profiling/            timers, resources (psutil), profiler, memory snapshot, logger
 eval/periodic.py      held-out accuracy during training, sharded across ranks
-analysis/             compare_runs, parity, overhead, curves (training curves + accuracy parity check)
-scripts/slurm/        common.sh, train_{1,2,4}gpu, parity, overhead, prep_cpu
+profiling/            timers, resources (psutil), profiler, memory (snapshot + breakdown), logger,
+                      async_writer (background log I/O), tb_writer (single-file TensorBoard events)
+bench/                allreduce_bench (pure NCCL all-reduce cost, 1 MB to all fp32 gradients)
+analysis/             compare_runs, parity, overhead, curves (training curves + accuracy parity),
+                      memory_report, profile_report + profile_plots (profiler traces),
+                      plots (report figures + summary table)
+scripts/slurm/        common.sh, train_{1,2,4}gpu, parity, overhead, eval_1gpu, prep_cpu,
+                      opt_variants (O1-O3 timing + all-reduce bench), cpu_sweep (data-prep workers)
 ```
