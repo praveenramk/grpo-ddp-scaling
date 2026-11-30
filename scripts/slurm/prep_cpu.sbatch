@@ -2,7 +2,7 @@
 # CPU data preparation (dedupe + verify OpenMathInstruct-2). From the repo root:
 #   sbatch scripts/slurm/prep_cpu.sbatch --split train_5M --sources gsm8k_level
 #SBATCH --job-name=prep
-#SBATCH --partition=short
+#SBATCH --partition=courses
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=32
 #SBATCH --mem=64G

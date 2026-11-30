@@ -6,7 +6,7 @@
 # Results: <checkpoint>/eval/ for a checkpoint directory, or runs/eval_<job id>/ for a model name
 # (override with --out_dir). Arguments are passed to eval.evaluate.
 #SBATCH --job-name=eval
-#SBATCH --partition=gpu-short
+#SBATCH --partition=gpu
 #SBATCH --gres=gpu:v100-sxm2:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4

@@ -4,7 +4,7 @@
 # reference's GradScaler init_scale (65536). From the repo root:
 #   sbatch scripts/slurm/parity.sbatch
 #SBATCH --job-name=parity
-#SBATCH --partition=gpu-short
+#SBATCH --partition=courses-gpu
 #SBATCH --gres=gpu:v100-sxm2:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4

@@ -4,7 +4,7 @@
 #   1 GPU:  sbatch scripts/slurm/overhead.sbatch
 #   2 GPUs: sbatch --gres=gpu:v100-sxm2:2 --cpus-per-task=8 --export=ALL,NPROC=2 scripts/slurm/overhead.sbatch
 #SBATCH --job-name=overhead
-#SBATCH --partition=gpu-short
+#SBATCH --partition=courses-gpu
 #SBATCH --gres=gpu:v100-sxm2:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4

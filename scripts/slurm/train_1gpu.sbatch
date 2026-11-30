@@ -3,7 +3,7 @@
 #   RUN_NAME=fp16_1gpu sbatch scripts/slurm/train_1gpu.sbatch --set run.max_steps=20
 # Long runs: sbatch -p gpu --time=08:00:00 scripts/slurm/train_1gpu.sbatch ...
 #SBATCH --job-name=grpo1
-#SBATCH --partition=gpu-short
+#SBATCH --partition=courses-gpu
 #SBATCH --gres=gpu:v100-sxm2:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
