@@ -7,7 +7,7 @@ pytest.importorskip("matplotlib")
 
 from analysis.curves import load_run
 from analysis.plots import (cpu_scaling, full_gradient_ms, idle_per_gpu, load_cpu_sweep, main, markdown_table,
-                            strong_points, summary_rows, weak_points)
+                            strong_points, summary_rows, weak_points, weak_reference_time, window_step_time)
 from tests.test_curves import make_run
 
 
@@ -55,6 +55,35 @@ def test_strong_and_weak_points(tmp_path):
     assert pts[0] == (1, 1.0, 1.0)
     assert pts[1][0] == 2 and pts[1][1] == pytest.approx(12 / 9) and pts[1][2] == pytest.approx(12 / 9 / 2)
     assert weak_points(u1, [uw]) == [(1, 1.0), (2, pytest.approx(12 / 12.5))]
+
+
+def _timed_run(name, world, step_times, skip=2):
+    """In-memory run whose metrics.jsonl has per-step t_step and whose summary averages after `skip`."""
+    rest = step_times[skip:]
+    return {"name": name, "world_size": world, "metrics": [{"step": i, "t_step": t} for i, t in enumerate(step_times)],
+            "summary": {"steps": len(step_times), "summary_excludes_first_steps": skip,
+                        "step_time_s": sum(rest) / len(rest)}}
+
+
+def test_weak_efficiency_uses_the_weak_runs_window():
+    # 1-GPU reference: steps 3-50 at 10 s, steps 51-300 at 12 s (longer answers later in training)
+    ref = _timed_run("ref", 1, [15.0, 15.0] + [10.0] * 48 + [12.0] * 250)
+    weak = _timed_run("weak", 2, [15.0, 15.0] + [10.5] * 48)          # 50 steps, stop_after
+    assert window_step_time(ref, 2, 50) == pytest.approx(10.0)
+    assert weak_reference_time(ref, weak) == (pytest.approx(10.0), "steps 3-50")
+    assert weak_points(ref, [weak]) == [(1, 1.0), (2, pytest.approx(10.0 / 10.5))]
+    # the whole-run reference (11.66 s) would have claimed more than 100%
+    assert ref["summary"]["step_time_s"] / 10.5 > 1.1
+
+
+def test_weak_efficiency_falls_back_without_a_covering_window():
+    ref = _timed_run("ref", 1, [15.0, 15.0] + [10.0] * 20)              # shorter than the weak run
+    weak = _timed_run("weak", 2, [15.0, 15.0] + [10.5] * 48)
+    assert window_step_time(ref, 2, 50) != window_step_time(ref, 2, 50)  # NaN: window not covered
+    t, label = weak_reference_time(ref, weak)
+    assert t == pytest.approx(10.0) and label == "whole reference run"
+    no_t = {**ref, "metrics": [{"step": i} for i in range(22)]}         # metrics without t_step
+    assert weak_reference_time(no_t, weak)[1] == "whole reference run"
 
 
 def test_idle_per_gpu():

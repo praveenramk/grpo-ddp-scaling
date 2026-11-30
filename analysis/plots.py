@@ -23,7 +23,11 @@ Figures 3 (chunked log-probs) and 6 (batch sweep) of the original plan were drop
 
 Definitions (step times exclude warm-up steps, run.summary_skip):
   strong speedup  S(N) = T_step(reference) / T_step(N);   efficiency = S(N) / N
-  weak efficiency E(N) = T_step(1 GPU) / T_step(N)  (N times the work in the same time = 100%)
+  weak efficiency E(N) = T_step(1 GPU) / T_step(N)  (N times the work in the same time = 100%).
+                  T_step(1 GPU) is taken over the weak run's own steps (e.g. 3-50 of a 50-step weak run),
+                  from the reference's metrics.jsonl, so both sides cover the same training phase (step
+                  time follows answer length, which changes during training). Falls back to the
+                  reference's whole-run mean when its metrics lack t_step or don't cover that window.
   idle per GPU    = t_rollout(slowest rank) * (1 - 1 / imbalance): mean wait of a rank for the slowest
   all-reduce share = benchmark time of one all-reduce of all fp32 gradients / step time: an upper
                      bound on communication per step if none of it overlapped with the backward pass
@@ -65,12 +69,39 @@ def strong_points(runs: list[dict]) -> list[tuple[int, float, float]]:
     return sorted(pts)
 
 
+def _warmup(run: dict) -> int:
+    """Warm-up steps the run's summary excluded (run.summary_skip, default 2)."""
+    return int(run["summary"].get("summary_excludes_first_steps", 2))
+
+
+def _n_steps(run: dict) -> int:
+    return int(run["summary"].get("steps", len(run["metrics"])))
+
+
+def window_step_time(run: dict, first: int, end: int) -> float:
+    """Mean per-step t_step over 0-based steps first <= step < end, from metrics.jsonl.
+    NaN unless every step in the window is logged with t_step."""
+    ts = [m["t_step"] for m in run.get("metrics", []) if "t_step" in m and first <= m["step"] < end]
+    return sum(ts) / len(ts) if ts and len(ts) == end - first else float("nan")
+
+
+def weak_reference_time(ref: dict, weak: dict) -> tuple[float, str]:
+    """(1-GPU step time over the weak run's window, window label). The window is the weak run's
+    averaged steps (after its warm-up); falls back to the reference's whole-run step time."""
+    first, end = _warmup(weak), _n_steps(weak)
+    t = window_step_time(ref, first, end)
+    if t == t:
+        return t, f"steps {first + 1}-{end}"
+    return step_time(ref), "whole reference run"
+
+
 def weak_points(ref: dict | None, runs: list[dict]) -> list[tuple[int, float]]:
-    """(GPUs, weak efficiency) with the 1-GPU reference as the point (1, 1.0)."""
+    """(GPUs, weak efficiency) with the 1-GPU reference as the point (1, 1.0); each weak run is
+    compared with the reference over the same steps (weak_reference_time)."""
     if ref is None or not runs:
         return []
-    t1 = step_time(ref)
-    return sorted([(ref["world_size"], 1.0)] + [(r["world_size"], t1 / step_time(r)) for r in runs])
+    return sorted([(ref["world_size"], 1.0)] +
+                  [(r["world_size"], weak_reference_time(ref, r)[0] / step_time(r)) for r in runs])
 
 
 def idle_per_gpu(summary: dict) -> float:
@@ -137,13 +168,15 @@ def summary_rows(groups: dict[str, dict[str, list[dict]]], bench: dict | None) -
         for kind in ("strong", "weak"):
             for r in sorted(g.get(kind, []), key=lambda r: r["world_size"]):
                 s, n, t = r["summary"], r["world_size"], step_time(r)
+                window = ""
                 if ref is None:
                     sp = eff = float("nan")
                 elif kind == "strong":
                     sp = step_time(ref) / t
                     eff = sp / (n / ref["world_size"])
                 else:
-                    eff = step_time(ref) / t
+                    t1, window = weak_reference_time(ref, r)
+                    eff = t1 / t
                     sp = eff * n            # throughput speedup (scaled speedup)
                 e = final_eval(r)
                 rows.append({
@@ -160,6 +193,7 @@ def summary_rows(groups: dict[str, dict[str, list[dict]]], bench: dict | None) -
                     "async_ceiling": round(s.get("async_ceiling", float("nan")), 2),
                     "accuracy_pct": f"{100 * e['accuracy']:.1f}" if e else "",
                     "accuracy_ci95": "-".join(f"{100 * x:.1f}" for x in e["accuracy_ci95"]) if e else "",
+                    "weak_reference_window": window,
                 })
     return rows
 
@@ -383,6 +417,13 @@ def main(argv=None):
     if r_un and r_op:
         for line in parity_check([r_un, r_op]):
             print(f"[optimized vs unoptimized] {line}")
+    for key, label in PIPELINES:
+        ref = reference(groups[key]["strong"])
+        for r in groups[key]["weak"] if ref else []:
+            t1, window = weak_reference_time(ref, r)
+            print(f"[{label}] weak {r['name']}: efficiency {100 * t1 / step_time(r):.1f}% "
+                  f"({ref['name']} {t1:.2f} s over {window} vs {step_time(r):.2f} s); "
+                  f"against the whole reference run {100 * step_time(ref) / step_time(r):.1f}%")
     for p_ in cpu_scaling(sweep):
         print(f"cpu workers {p_['workers']:3d}: verify {p_['verify_s']:.1f} s (x{p_['verify_speedup']:.2f}, "
               f"eff {100 * p_['verify_eff']:.0f}%), whole job {p_['wall_s']:.0f} s (x{p_['wall_speedup']:.2f})")
