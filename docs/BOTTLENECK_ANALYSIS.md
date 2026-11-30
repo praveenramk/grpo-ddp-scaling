@@ -23,7 +23,7 @@ Last updated: Nov 27, 2026.
 | U1 | Redundant `old_logprobs` pass: 8% (§3) | with 1 epoch it equals the update's first forward | **O1** `parallel.reuse_epoch0_logprobs` | yes | ✅ 11.8 → 11.0 s/step (−6.8%), `o1_1gpu_t50` |
 | S2 | Straggler at 2 GPUs: faster rank waits ~2.7 s in the all-reduce (§5) | `prof_2gpu`, imbalance 1.11 | none (O6 length-aware assignment, optional) | – | reported, not fixed |
 | C | Communication (§5) | one ~1.98 GB fp32 all-reduce per step on NVLink | none needed (O7 not attempted) | – | ✅ measured: all fp32 gradients 48.1 ms at 41 GB/s bus bandwidth = **0.5% of the 9.2 s 2-GPU step**, vs ~2.7 s of straggler wait (job 12203448) |
-| G1 | Per-token launch overhead: ~1,470 kernels per token, median 4 µs (§3) | `prof_1gpu` | O5 static cache + CUDA graphs | yes | not attempted (out of scope, plan §8) |
+| G1 | Per-token launch overhead: ~1,470 kernels per token, median 4 µs (§3) | `prof_1gpu`; after O2 `prof_o2_1gpu`: ~21 ms of GPU work vs 30.5 ms wall per decode step | O5 static cache + CUDA graphs | up to rounding | not attempted (out of scope, plan §8). **Ceiling measured:** ~30% of generation is GPU idle, so at most ~1.4× on generation, ~1.3× per step (10.5 → ~8.2 s) |
 
 **Headline numbers, unoptimized vs optimized** (optimized = baseline + kept fixes; filled from `analysis/plots.py` → `docs/figures/report/summary_table.md`):
 
@@ -157,6 +157,23 @@ Last updated: Nov 27, 2026.
 - **H2 🔍 The attention kernel is a poor fit for one-token-at-a-time decoding.** It takes 228 µs per call (averaged with the update's larger calls). A different scaled-dot-product-attention backend during generation only might be cheaper. Results are the same up to floating-point rounding.
 - **H3 Top-p sampling over the full 152k vocabulary,** with a sort plus several full-vocabulary elementwise ops every token step. This is part of the algorithm (top_p 0.9, top_k 0), so it stays. It is reported as a fixed cost.
 
+### After O2: what the GPU does per token (`prof_o2_1gpu`, Nov 29)
+Same config as `opt_1gpu` (O1 + O2), profiler on, 2 profiled steps (job 12241132). Kernel times are real; wall times are inflated by the profiler.
+
+| Per step, rollout | Before O2 (`prof_1gpu`) | After O2 (`prof_o2_1gpu`) |
+|---|---|---|
+| GPU work (kernel time) | 7.53 s for 253 decode steps | **5.46 s** for 256 decode steps |
+| GPU work per decode step | ~29.8 ms | **~21.3 ms** (−29%) |
+| dtype casts / copies | ~3.25 s (43%) | **~1.1 s (20%)**; `float16_copy` kernels 17.1% → 2.7% of all GPU time |
+| Kernels per decode step | ~1,470 | ~1,405 (launch count barely changed) |
+| GPU busy during decoding (timeline) | rises 45% → 65% | rises 40% → 52% |
+
+**What it shows:**
+- **O2 removed ~2.1 s of GPU work per step,** two-thirds of the casts. The remaining copies are the KV head repeat (2 → 14 heads, `repeat_kv`) and the cache concatenation (`CatArrayBatchedCopy`).
+- **But the wall time fell only 0.66 s, and the GPU got idler.** The ~1,400 launches per token were not touched, so the CPU stayed the limit. That is the direct evidence that generation is launch-bound.
+- **The ceiling for O5 (CUDA graphs).** Unprofiled, a decode step takes 30.5 ms (`opt_1gpu`). The GPU work is ~21 ms, so about 30% of generation is the GPU waiting for launches. Removing all launch overhead would give at most ~1.4× on generation: rollout ~7.6 s → ~5.3 s, step 10.5 → ~8.2 s (~1.3×). That is a moderate gain, not a several-fold one.
+- **Where the remaining ~21 ms goes** (rollout, per step): attention ~1.4 s (26%), casts/copies ~1.1 s (20%), GEMM ~1.05 s (19%), top-p sampling over the 152k vocabulary (elementwise + sort) ~1.3 s (~24%), other ~0.5 s. The hardware minimum for one token of 48 sequences is ~1–2 ms. So after O5, the next levers would be GQA attention without `repeat_kv`, and cheaper sampling, not launches.
+
 **Profiler figures** (`prof_1gpu`, rank 0, one profiled step; regenerate with the commands in §7):
 
 ![GPU busy vs idle per phase](figures/prof_1gpu_rank0_gpu_busy_by_phase.png)
@@ -284,7 +301,7 @@ Rules for every fix:
 | O2 | H1 fp32 key cache re-cast every token | `parallel.fp16_kv_cache: true`: the generation cache stores keys in fp16, so each key is cast once when written instead of the whole cache every token (`train/rollout.py::make_half_kv_cache`) | most of the key-cache cast time (part of rollout's 43% in casts); the KV head repeat copies remain | **better speedup**: it shrinks the part that doesn't scale | **yes, bit-exact** (CPU test: identical tokens and logits under fp16 autocast) | ✅ **kept** | Same-node 50-step runs (job 12203448): **11.3 → 10.7 s/step (1.06×)**; **33.8 → 31.2 ms per decode step (−7.7%)** at the same number of decode steps (251 vs 252), so the 0.66 s saved per rollout is exactly 252 × 2.6 ms. Rollout tok/s rose more (761 → 885, +16%) partly because the O2 run happened to write longer answers (mean 145 vs 134 tokens): ms per decode step is the fair metric. Smaller than the 43% cast share suggested: generation is also bound by the CPU launching ~1,470 kernels per token, so removing GPU work only helps where the GPU was the critical path |
 | O3 | H2 attention kernel in decoding | `parallel.generate_sdpa: math`: PyTorch's math attention during generation only (V100 has no flash kernel; the default is memory-efficient) | part of 14% | better speedup | up to rounding | ⛔ **dropped** | **11.3 → 14.4 s/step (0.79×)**, rollout 761 → 565 tok/s; with O2: 12.7 s. 33.8 → **45.4 ms per decode step**; with O2 40.0 ms. The math kernel is slower than memory-efficient attention for one-token decoding with a growing cache (job 12203448) |
 | O4 | B3 fragmentation + U2 small micro-batches | `expandable_segments:True`, then micro-batch 8 | a few %, steadier steps | neutral | yes | 💡 | – |
-| O5 | G1 per-token overhead (~1,470 kernels per token) | static KV cache + CUDA graphs / `torch.compile` | largest (rollout several-fold) | better speedup | yes | 💡 needs approval: plan §8 lists it as out of scope, and it may not work on V100 + PyTorch 2.14 | – |
+| O5 | G1 per-token overhead (~1,470 kernels per token) | static KV cache + CUDA graphs / `torch.compile` | **measured ceiling ~1.3× per step** (generation ≤ ~1.4×: ~21 ms GPU work vs 30.5 ms wall per decode step, `prof_o2_1gpu`) | better speedup | yes | 💡 needs approval: plan §8 lists it as out of scope, and it may not work on V100 + PyTorch 2.14 | – |
 | O6 | S2 rank imbalance at 2+ GPUs | length-aware prompt assignment (plan S2) | 0 on 1 GPU; up to ~10% at 2 GPUs | better | yes | 💡 optional | – |
 | O7 | Communication | DDP bucket size 5/25/100 MB, fp16 gradient compression | ~0 on 1 GPU | small (expected) | compression only up to rounding | 💡 | – |
 | – | G1 tail: 253 token steps for 135-token answers | lower `max_new_tokens` | proportional | better | **no**: changes the algorithm | ⛔ not a pure optimization | – |
