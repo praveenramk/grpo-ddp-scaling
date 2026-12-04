@@ -6,7 +6,8 @@ import pytest
 
 pytest.importorskip("matplotlib")
 
-from analysis.curves import load_run, main, parity_check, phase_seconds, rolling_mean, summary_rows
+from analysis.curves import (critical_path_seconds, load_run, main, parity_check, phase_seconds, rolling_mean,
+                             summary_rows)
 from eval.periodic import wilson_interval
 
 
@@ -122,6 +123,22 @@ def test_kl_panel_falls_back_without_reference(tmp_path):
         m.pop("kl_ref"); m["approx_kl_old"] = 0.001
     keys = [k for k, _ in panels_for([run])]
     assert "kl_ref" not in keys and "approx_kl_old" in keys
+
+
+def test_critical_path_removes_the_double_counted_wait():
+    # 2 GPUs: max rollout from the slow rank, max update from the fast rank (which waited 1.4 s)
+    phases = {"prep": 0.0, "rollout": 7.4, "old_logprobs": 0.8, "reward": 0.1, "update": 2.3, "other": 0.0}
+    run = {"world_size": 2, "summary": {"phase_time_s": phases, "step_time_s": 9.2}}
+    secs, idle = critical_path_seconds(run)
+    assert idle == pytest.approx(1.4)
+    assert secs["update"] == pytest.approx(0.9) and secs["rollout"] == 7.4
+    assert sum(secs.values()) == pytest.approx(9.2)
+    # 1 GPU: unchanged, even if the phases do not add up exactly
+    one = {"world_size": 1, "summary": {"phase_time_s": phases, "step_time_s": 10.0}}
+    assert critical_path_seconds(one) == (phase_seconds(one), 0.0)
+    # no excess (phases under the step): unchanged
+    short = {"world_size": 2, "summary": {"phase_time_s": phases, "step_time_s": 11.0}}
+    assert critical_path_seconds(short) == (phase_seconds(short), 0.0)
 
 
 def test_phase_seconds_without_reference_phase():

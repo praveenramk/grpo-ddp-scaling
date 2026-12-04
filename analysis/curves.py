@@ -161,6 +161,24 @@ def phase_seconds(run: dict) -> dict[str, float]:
     return out
 
 
+def critical_path_seconds(run: dict) -> tuple[dict[str, float], float]:
+    """(phase seconds along the slowest GPU's timeline, seconds the faster GPU idles).
+
+    Each phase time in summary.json is the maximum over ranks (train/distributed.py::reduce_metrics).
+    At N > 1 GPUs the slowest rollout and the longest update come from different ranks: the faster
+    rank's update includes its wait at the gradient all-reduce. So the phases add up to more than the
+    measured step, and the excess is that wait, counted twice. It is taken off the update here, so the
+    phases add up to the step time; for 2 GPUs the excess is the faster GPU's idle time per step.
+    1-GPU runs are returned unchanged (excess 0)."""
+    secs = phase_seconds(run)
+    step = run["summary"].get("step_time_s")
+    if run.get("world_size", 1) <= 1 or not isinstance(step, (int, float)) or step != step:
+        return secs, 0.0
+    excess = max(sum(secs.values()) - step, 0.0)
+    secs["update"] = max(secs["update"] - excess, 0.0)
+    return secs, excess
+
+
 def panels_for(runs: list[dict]) -> list[tuple[str, str]]:
     """Without a reference model (kl_coef = 0) there is no KL-to-reference; show the per-update
     drift from the rollout policy instead."""
@@ -263,15 +281,18 @@ def _training_curves(plt, runs, path, window: int):
 
 
 def _phase_breakdown(plt, runs, path):
-    rows = [(r["label"], phase_seconds(r)) for r in runs if r["summary"].get("phase_time_s")]
+    rows = [(r["label"], r.get("world_size", 1), *critical_path_seconds(r))
+            for r in runs if r["summary"].get("phase_time_s")]
     if not rows:
         return False
     fig, ax = plt.subplots(figsize=(8, 0.8 + 0.6 * len(rows)), facecolor=SURFACE)
-    _style(ax, "Mean time per step by phase (warm-up steps excluded)", "seconds per step")
+    multi = any(n > 1 for _, n, _, _ in rows)
+    _style(ax, "Mean time per step by phase (warm-up steps excluded"
+               + ("; multi-GPU bars follow the slowest GPU)" if multi else ")"), "seconds per step")
     ax.title.set_position((0, 1.0))
     ax.set_title(ax.get_title(loc="left"), loc="left", color=TEXT, fontsize=11, pad=26)
     ax.grid(axis="y", visible=False)
-    for yi, (label, secs) in enumerate(rows):
+    for yi, (label, n, secs, idle) in enumerate(rows):
         left, total = 0.0, sum(secs.values())
         for pi, (key, name) in enumerate(PHASES):
             w = secs[key]
@@ -281,8 +302,9 @@ def _phase_breakdown(plt, runs, path):
                 ax.text(left + w / 2, yi, f"{100 * w / total:.0f}%", ha="center", va="center",
                         fontsize=8, color=TEXT)
             left += w
-        ax.text(left, yi, f"  {total:.1f} s", va="center", fontsize=8.5, color=TEXT)
-    ax.set_yticks(range(len(rows)), [lbl for lbl, _ in rows])
+        note = f" · {'faster' if n == 2 else 'fastest'} GPU idles {idle:.1f} s" if idle >= 0.05 else ""
+        ax.text(left, yi, f"  {total:.1f} s{note}", va="center", fontsize=8.5, color=TEXT)
+    ax.set_yticks(range(len(rows)), [row[0] for row in rows])
     ax.invert_yaxis()
     ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, ncol=len(PHASES), loc="lower left",
               bbox_to_anchor=(0, 1.0), handlelength=1.2, borderaxespad=0.2)

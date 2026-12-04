@@ -298,7 +298,7 @@ Kept optimizations (`configs/experiments/optimized_g12.yaml`): O1 (`parallel.reu
 | Held-out accuracy (1,319) | 48.4% [45.8-51.1] | 48.2% [45.5-50.9] | |
 
 ![Fig. 2: seconds per step by phase](figures/report/fig2_phase_breakdown.png)
-*Fig. 2 (`analysis/plots.py`). Stacked seconds per step by phase for each configuration (1 and 2 GPUs, strong and weak, unoptimized and optimized).*
+*Fig. 2 (`analysis/plots.py`). Stacked seconds per step by phase for each configuration (1 and 2 GPUs, strong and weak, unoptimized and optimized). Each phase time is the maximum over GPUs, and at 2 GPUs the slowest rollout and the longest update come from different GPUs, so their raw sum exceeds the step by the faster GPU's wait. Multi-GPU bars therefore follow the slowest GPU (the update is shortened by that excess) and add up to the measured step time; the label gives the faster GPU's idle time per step.*
 
 ### 6.3 Multi-GPU strong and weak scaling
 
@@ -430,7 +430,7 @@ The single run so far used 32 CPUs (job 11919685) and took 7 min 38 s:
 
 At 32 workers, the parallel stage is about 1% of the wall time. By Amdahl's law, adding workers can change the total by at most a few seconds. The worker sweep measures how verify throughput itself scales.
 
-Worker sweep (`sbatch scripts/slurm/cpu_sweep.sbatch`, `short` partition, 32 CPUs, 81k rows, input already cached; `docs/TASKS.csv` B2.7):
+Worker sweep (`sbatch scripts/slurm/cpu_sweep.sbatch`, job 12206548, `short` partition, 32 CPUs, 81k rows, input already cached; `runs/cpu_sweep_12206548`, `docs/TASKS.csv` B2.7):
 
 | Workers | Verify | Speedup | Efficiency | Whole job | Whole-job speedup |
 |---|---|---|---|---|---|
@@ -560,7 +560,7 @@ Please verify all entries (the arXiv IDs were written from memory).
 | `runs/prof_1gpu`, `runs/prof_2gpu` | 8-step profiler traces |
 | `runs/unopt_1gpu_t50`, `runs/o1_1gpu_t50` | 50-step timing: unoptimized, O1 |
 | `runs/opt_{ctrl,o2,o3,o2o3}_t50_12203448`, `runs/allreduce_2gpu_12203448.json` | O2/O3 variants on one GPU, same node; all-reduce benchmark (job 12203448) |
-| `runs/cpu_sweep_<job>` | CPU worker sweep, 1-32 workers **[TBD: job id]** |
+| `runs/cpu_sweep_12206548` | CPU worker sweep, 1-32 workers (job 12206548) |
 | `runs/opt_1gpu`, `runs/opt_2gpu`, `runs/opt_weak_2gpu` | Final optimized runs (O1 + O2): 1 GPU 300 steps (job 12225461), 2 GPU strong 300 steps (job 12237358), 2 GPU weak 50 steps |
 | `runs/prof_o2_1gpu` | 8-step profiler trace of the optimized pipeline (job 12241132) |
 
