@@ -102,7 +102,7 @@ def test_summary_rows(tmp_path):
     assert by["u2"]["speedup"] == pytest.approx(1.33) and by["u2"]["efficiency_pct"] == "67"
     assert by["uw"]["efficiency_pct"] == "96" and by["uw"]["speedup"] == pytest.approx(1.92)
     assert by["o2"]["vs_unopt_1gpu"] == pytest.approx(2.4) and by["o1"]["vs_unopt_1gpu"] == pytest.approx(1.5)
-    assert by["u2"]["allreduce_share_pct"] == "0" and by["u1"]["allreduce_share_pct"] == ""
+    assert by["u2"]["allreduce_share_pct"] == "0.2" and by["u1"]["allreduce_share_pct"] == ""
     assert by["o1"]["accuracy_pct"] == "48.0"
     md = markdown_table(rows)
     assert md.count("\n") == len(rows) + 2 and "| u2 | unoptimized | strong | 2 |" in md

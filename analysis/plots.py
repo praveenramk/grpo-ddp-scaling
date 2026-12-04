@@ -153,8 +153,8 @@ def cpu_scaling(sweep: list[dict]) -> list[dict]:
              "wall_speedup": b["wall_s"] / r["wall_s"]} for r in sweep]
 
 
-def _pct(x: float) -> str:
-    return "" if x != x else f"{100 * x:.0f}"
+def _pct(x: float, digits: int = 0) -> str:
+    return "" if x != x else f"{100 * x:.{digits}f}"
 
 
 def summary_rows(groups: dict[str, dict[str, list[dict]]], bench: dict | None) -> list[dict]:
@@ -187,7 +187,7 @@ def summary_rows(groups: dict[str, dict[str, list[dict]]], bench: dict | None) -
                     "rollout_tok_per_s": round(s.get("rollout_tok_per_s", float("nan")), 0),
                     "speedup": round(sp, 2), "efficiency_pct": _pct(eff),
                     "vs_unopt_1gpu": round(step_time(base1) / t, 2) if base1 and kind == "strong" else "",
-                    "allreduce_share_pct": _pct(ar_ms / 1e3 / t) if n == (bench or {}).get("world_size") else "",
+                    "allreduce_share_pct": _pct(ar_ms / 1e3 / t, 1) if n == (bench or {}).get("world_size") else "",
                     "rollout_imbalance": round(s.get("rollout_imbalance", float("nan")), 2),
                     "peak_mem_gb": round(s.get("peak_mem_gb", float("nan")), 1),
                     "async_ceiling": round(s.get("async_ceiling", float("nan")), 2),

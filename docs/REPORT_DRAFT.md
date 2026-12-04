@@ -12,13 +12,13 @@ We post-train Qwen2.5-0.5B-Instruct with Group Relative Policy Optimization (GRP
 
 On one GPU, a 12-prompt by 4-rollout step takes 11.8 s. Autoregressive generation takes 70% of that, the policy update 21% and a redundant log-prob pass 8% (`runs/unopt_1gpu_t50`).
 
-Strong scaling to 2 GPUs (same global batch, same 300 steps) gives a 1.26-1.31x speedup, or 63-65% efficiency, at unchanged held-out GSM8K accuracy: 46.9% versus 48.4% [45.8-51.1] on 1 GPU (`runs/base_2gpu`, `runs/fmt0.25_ep1`). Weak scaling reaches 93-97% efficiency (`runs/weak_2gpu`).
+Strong scaling to 2 GPUs (same global batch, same 300 steps) gives a 1.26-1.31x speedup, or 63-65% efficiency, at unchanged held-out GSM8K accuracy: 46.9% versus 48.4% [45.8-51.1] on 1 GPU (`runs/base_2gpu`, `runs/fmt0.25_ep1`). Weak scaling reaches 96% efficiency (`runs/weak_2gpu`, against the 1-GPU run over the same steps).
 
 Profiling shows that strong scaling is limited by two effects, not by communication:
 - **Generation cost.** Generation time is set by the number of decode steps and a fixed per-token overhead, not by batch size, so it barely shrinks when each GPU gets fewer sequences.
 - **Stragglers.** The faster GPU waits about 2.7 s inside the gradient all-reduce for the slower GPU to finish generating (`runs/prof_2gpu`).
 
-We trace 43% of generation's GPU time to an fp32 key cache that is re-cast to fp16 on every token, and evaluate three exact or near-exact optimizations. Removing the redundant pass (O1) cuts the 1-GPU step by 6.8%. Results for the fp16 key cache (O2), the generation attention backend (O3) and the optimized multi-GPU runs are **[TBD: opt_variants and final runs]**.
+We trace 43% of generation's GPU time to an fp32 key cache that is re-cast to fp16 on every token, and evaluate three exact or near-exact optimizations. Removing the redundant pass (O1) cuts the 1-GPU step by 6.8%, and an fp16 key cache (O2, bit-exact) by a further 1.06x; a different attention backend (O3) made generation slower and was dropped. The optimized pipeline is faster at every GPU count (10.5 s vs 11.5 s on 1 GPU, 8.2 s vs 9.2 s on 2), at the same accuracy, but its strong-scaling speedup is unchanged (1.28x, 64%): O1 removes work that already scaled, O2 shortens the part that does not, and the two cancel. A profile after O2 shows the GPU doing ~21 ms of work in each 30.5 ms decode step, which bounds what removing launch overhead (CUDA graphs) could still gain at about 1.3x per step.
 
 ---
 
@@ -134,7 +134,7 @@ The modules are `train/` (step, rollout, loss, advantages, distributed), `profil
 |---|---|---|---|
 | `gpu` | 1 | 8 h | 1-GPU runs |
 | `gpu-short` | 2 (verified) | 2 h | 1- and 2-GPU runs (all results so far) |
-| `multigpu` | up to 8 | 24 h | 3-4 GPU runs; access pending **[TBD: approved or not]** |
+| `multigpu` | up to 8 | 24 h | 3-4 GPU runs; not used (no 3-4 GPU results; **[TBD: confirm access status]**) |
 | `short` | CPU only | – | Data preparation, CPU sweep, trace analysis |
 
 All scaling runs use V100-SXM2 nodes, and each multi-GPU run stays on a single node.
@@ -260,26 +260,45 @@ Rules: each optimization changes how a step runs, never what it computes. It is 
 |---|---|---|---|---|---|---|
 | – | (unoptimized) | – | – | 11.8 s | – | `runs/unopt_1gpu_t50` |
 | O1 | redundant old_logprobs (8%) | old log-probs come from the update's first forward (`parallel.reuse_epoch0_logprobs`) | yes (identical loss, grad norm, parameters) | 11.0 s | −6.8% | `runs/o1_1gpu_t50` |
-| O1 (same-node control) | | | | **[TBD: opt_ctrl step]** | | `runs/opt_ctrl_t50_<tag>` |
-| O1+O2 | fp32 key cache re-cast every token | cache stores fp16 keys (`parallel.fp16_kv_cache`) | yes, bit-exact on CPU | **[TBD: opt_o2 step]** | **[TBD]** | `runs/opt_o2_t50_<tag>` |
-| O1+O3 | attention kernel for 1-token queries | math SDPA backend during generation only (`parallel.generate_sdpa=math`) | up to rounding | **[TBD: opt_o3 step]** | **[TBD]** | `runs/opt_o3_t50_<tag>` |
-| O1+O2+O3 | both | both | | **[TBD: opt_o2o3 step]** | **[TBD]** | `runs/opt_o2o3_t50_<tag>` |
+| O1 (same-node control) | | | | 11.3 s (33.8 ms per decode step) | control for the rows below | `runs/opt_ctrl_t50_12203448` |
+| O1+O2 | fp32 key cache re-cast every token | cache stores fp16 keys (`parallel.fp16_kv_cache`) | yes, bit-exact on CPU | 10.7 s (31.2 ms) | 1.06x vs control; −7.7% per decode step | `runs/opt_o2_t50_12203448` |
+| O1+O3 | attention kernel for 1-token queries | math SDPA backend during generation only (`parallel.generate_sdpa=math`) | up to rounding | 14.4 s (45.4 ms) | 0.79x: slower, dropped | `runs/opt_o3_t50_12203448` |
+| O1+O2+O3 | both | both | | 12.7 s (40.0 ms) | 0.89x: dropped | `runs/opt_o2o3_t50_12203448` |
 | O4 | allocator fragmentation | `expandable_segments:True` | yes | not attempted | – | – |
 
 O1 details (`runs/o1_1gpu_t50`): old_logprobs goes from 8% to 0%. The update grows from 2.5 to 2.7 s (+9%), because the entropy diagnostic is now an extra log-softmax inside the update. Rollout is unchanged (8.3 vs 8.1 s), peak memory goes from 17.7 to 17.6 GB, and reward, format and accuracy are within noise.
 
-Kept optimizations (`configs/experiments/optimized_g12.yaml`): **[TBD: final flag set]**.
+The four variants ran back to back on the same GPU (job 12203448), so node-to-node noise cancels. O2's decode steps match the control (252 vs 251), so the 0.66 s saved per rollout is exactly 252 × 2.6 ms. Its rollout throughput rose more (761 → 885 tok/s), partly because that run happened to write longer answers (145 vs 134 tokens); ms per decode step is the fair metric. O3's math kernel is slower than the memory-efficient kernel for one-token queries over a growing cache.
+
+**Why O2 gained less than the 43% cast share suggested.** A profile of the optimized pipeline (`runs/prof_o2_1gpu`, job 12241132) compared with `runs/prof_1gpu`:
+
+| Rollout, per step | Before O2 | After O2 |
+|---|---|---|
+| GPU work (kernel time) | 7.53 s (253 decode steps) | 5.46 s (256 decode steps) |
+| GPU work per decode step | ~29.8 ms | ~21.3 ms |
+| dtype casts / copies | ~3.25 s (43%) | ~1.1 s (20%) |
+| Kernels per decode step | ~1,470 | ~1,405 |
+| GPU busy while decoding | 45% → 65% | 40% → 52% |
+
+O2 removed about 2.1 s of GPU work per step, but the wall time fell only 0.66 s and the GPU became idler. The number of kernel launches did not change, so the CPU launching them stayed the limit. This is the most direct evidence that generation is launch-bound. The remaining copies are the KV-head repeat (2 → 14 heads) and the cache concatenation.
+
+![Fig. H: GPU time by kernel type after O2](figures/prof_o2_1gpu_rank0_kernel_time_by_type.png)
+![Fig. I: one training step on the GPU after O2](figures/prof_o2_1gpu_rank0_step_timeline.png)
+*Figs. H-I (`runs/prof_o2_1gpu`). Compare with Figs. B and D: the casts shrink from 43% to 20% of rollout GPU work, and decoding runs at 40-52% GPU busy instead of 45-65%.*
+
+Kept optimizations (`configs/experiments/optimized_g12.yaml`): O1 (`parallel.reuse_epoch0_logprobs: true`) and O2 (`parallel.fp16_kv_cache: true`). Everything else equals `baseline_g12.yaml` (enforced by `tests/test_config.py`).
 
 | Metric | Unoptimized | Optimized | Source |
 |---|---|---|---|
-| Step time (1 GPU) | 11.8 s | **[TBD: opt_1gpu step time]** | `runs/unopt_1gpu_t50`, **[TBD: run dir]** |
-| Rollout time / ms per decode step | 8.27 s / 32.7 ms | **[TBD]** | |
-| Rollout share of step | 70% | **[TBD]** | |
-| Async ceiling | 1.43x | **[TBD]** | |
-| 300-step training time | 57.8 min | **[TBD: opt_1gpu training time]** | `runs/fmt0.25_ep1` |
+| Step time (1 GPU, 300 steps) | 11.5 s (`fmt0.25_ep1`); 11.8 s over 50 steps | **10.5 s** (1.10x) | `runs/fmt0.25_ep1`, `runs/unopt_1gpu_t50`, `runs/opt_1gpu` |
+| Rollout time / ms per decode step | 8.27 s / 32.7 ms | ~7.6 s / 30.5 ms (248 decode steps) | |
+| Rollout share of step | 70% | 72% | |
+| Async ceiling | 1.43x | 1.38x | |
+| 300-step training time | 57.8 min | 52.4 min | `runs/fmt0.25_ep1`, `runs/opt_1gpu` |
+| Held-out accuracy (1,319) | 48.4% [45.8-51.1] | 48.2% [45.5-50.9] | |
 
 ![Fig. 2: seconds per step by phase](figures/report/fig2_phase_breakdown.png)
-*Fig. 2 **[TBD: generated by analysis/plots.py]**. Stacked seconds per step by phase for each configuration (1 and 2 GPUs, strong and weak, unoptimized and optimized).*
+*Fig. 2 (`analysis/plots.py`). Stacked seconds per step by phase for each configuration (1 and 2 GPUs, strong and weak, unoptimized and optimized).*
 
 ### 6.3 Multi-GPU strong and weak scaling
 
@@ -290,9 +309,9 @@ Kept optimizations (`configs/experiments/optimized_g12.yaml`): **[TBD: final fla
 | `runs/fmt0.25_ep1` | 1 | 12 (12) | 11.5 s | 57.8 min | 1.00 | 48.4% [45.8-51.1] |
 | `runs/base_1gpu_s43` | 1 | 12 (12) | 12.0 s | 60.1 min | (seed 43) | 45.9% [43.3-48.6] |
 | `runs/base_2gpu` (strong) | 2 | 12 (6) | 9.2 s | 45.9 min | 1.26-1.31x / 63-65% | 46.9% [44.2-49.6] |
-| `runs/weak_2gpu` (weak, 50 steps) | 2 | 24 (12) | 12.4 s | – | 1.94 vs 1.00-1.04 prompts/s → 93-97% | n/a (different batch) |
+| `runs/weak_2gpu` (weak, 50 steps) | 2 | 24 (12) | 12.4 s | – | 96.1% (11.94 s on 1 GPU over the same steps 3-50); 1.92x throughput | n/a (different batch) |
 
-Speedup ranges use both 1-GPU seeds as T_1, which differ by about 4% in step time.
+Speedup ranges use both 1-GPU seeds as T_1, which differ by about 4% in step time. Weak efficiency compares the weak run with the 1-GPU run over the same steps (3-50), because step time follows answer length, which changes during training; against the whole 300-step 1-GPU run it would read 92.8%.
 
 **Why strong scaling stops at about 1.3x.**
 - **Generation barely shrinks with fewer sequences.** The slowest rank's rollout is about 7.5 s with 24 sequences per GPU, against about 8.0 s with 48 on one GPU. Rollout throughput summed over GPUs moves only from 811 to 851 tok/s (`runs/base_2gpu`, `runs/fmt0.25_ep1`). Generation time is roughly decode steps × per-token overhead, and neither depends much on batch size. The per-GPU rollout GPU work does drop from 7.53 s (48 sequences) to 4.84 s (24 sequences), but wall time does not follow, because it is set by launch overhead (`runs/prof_1gpu`, `runs/prof_2gpu`).
@@ -305,16 +324,19 @@ Speedup ranges use both 1-GPU seeds as T_1, which differ by about 4% in step tim
 
 | Configuration | Unoptimized | Optimized |
 |---|---|---|
-| 1 GPU step (300 steps) | 11.5-12.0 s | **[TBD: opt_1gpu step]** |
-| 2 GPU strong step | 9.2 s | **[TBD: opt_2gpu step time]** |
-| 2 GPU strong speedup / efficiency | 1.26-1.31x / 63-65% | **[TBD: opt_2gpu speedup / efficiency]** |
-| 2 GPU weak efficiency | 93-97% | **[TBD: opt_weak_2gpu efficiency]** |
-| 3 GPU strong speedup / efficiency | **[TBD: multigpu]** | **[TBD: multigpu]** |
-| 4 GPU strong speedup / efficiency | **[TBD: multigpu]** (model predicts ~1.3x, ~33%) | **[TBD: multigpu]** |
-| 3-4 GPU weak efficiency | **[TBD: multigpu]** | **[TBD: multigpu]** |
+| 1 GPU step (300 steps) | 11.5-12.0 s | **10.5 s** (`runs/opt_1gpu`) |
+| 2 GPU strong step | 9.2 s | **8.2 s** (`runs/opt_2gpu`) |
+| 2 GPU strong speedup / efficiency | 1.26-1.31x / 63-65% | **1.28x / 64%** |
+| 2 GPU vs unoptimized 1 GPU | 1.26x | **1.41x** |
+| 2 GPU weak efficiency (same steps) | 96.1% | **96.7%** (`runs/opt_weak_2gpu`, 10.47 vs 10.13 s) |
+| Rollout imbalance, 2 GPU strong / weak | 1.11 / 1.06 | 1.10 / 1.04 |
+| Ms per decode step, 1 GPU → 2 GPU strong | – | 30.5 → 28.3 ms (1.08x for half the sequences) |
+| 3-4 GPUs | not run | not run (model predicts ~1.3x, ~33% at 4 GPUs) |
+
+**The optimizations did not change the speedup.** Both pipelines scale to 2 GPUs by the same factor (1.26x vs 1.28x), and the optimized one is faster at both GPU counts. That is the trade-off the model predicts: O1 removes 0.9 s from the part that already scaled (speedup down), O2 removes 0.66 s from generation (speedup up). Per decode step, splitting 48 sequences into 2 × 24 shortens the step only from 30.5 to 28.3 ms. Part of the optimized 2-GPU gain also comes from that run writing shorter answers (mean 126 vs 145 tokens, 239 vs 248 decode steps).
 
 ![Fig. 1: speedup and efficiency vs GPUs](figures/report/fig1_scaling.png)
-*Fig. 1 **[TBD: generated by analysis/plots.py]**. Speedup and parallel efficiency against GPU count, for strong and weak scaling, unoptimized and optimized.*
+*Fig. 1 (`analysis/plots.py`). Speedup and parallel efficiency against GPU count, for strong and weak scaling, unoptimized and optimized.*
 
 ### 6.4 Communication
 
@@ -326,18 +348,19 @@ Per optimizer step, each GPU all-reduces about 1.98 GB of fp32 gradients over NV
 
 | Message | dtype | Time | Bus bandwidth |
 |---|---|---|---|
-| 25 MB (one DDP bucket) | fp32 | **[TBD: allreduce_2gpu]** | **[TBD]** |
-| 1.98 GB (all gradients) | fp32 | **[TBD: allreduce_2gpu]** | **[TBD]** |
-| 0.99 GB (fp16-compressed gradients) | fp16 | **[TBD: allreduce_2gpu]** | **[TBD]** |
+| 1 MB | fp32 | 0.06 ms | 17 GB/s |
+| 25 MB (one DDP bucket) | fp32 | 0.77 ms | 34 GB/s |
+| 1,885 MiB = 1.98 GB (all gradients) | fp32 | **48.1 ms** | **41 GB/s** |
+| 1,885 MiB | fp16 | 48.2 ms | 41 GB/s |
 
-Source: `runs/allreduce_2gpu_<tag>.json` **[TBD: tag]**.
+Source: `runs/allreduce_2gpu_12203448.json` (20 iterations after 5 warm-up, 2 × V100-SXM2, NVLink).
 
-Communication fraction of the step: **[TBD: NCCL time per rank from `runs/prof_2gpu/profiler_nccl_rank*.json` and bench time / 9.2 s]**.
+**Communication fraction of the step: 0.5%.** One all-reduce of all fp32 gradients costs 48 ms, against a 9.2 s step (0.5%; 0.6% of the optimized 8.2 s step). This is an upper bound, since DDP overlaps buckets with the backward pass. So about 98% of rank 0's ~2.7 s inside the NCCL kernel is waiting for the slower rank, not transfer. Bandwidth saturates at ~41 GB/s from ~1 GB up; small messages are latency-bound, and DDP's 25 MB buckets already reach ~34 GB/s.
 
-Bucket-size tuning (P4: 5/25/100 MB) and fp16 gradient compression (P5) are implemented as config switches. They were not run, because communication is not the bottleneck on NVLink (`docs/TASKS.csv` M7.4, M7.5). **[TBD: run them or leave as future work.]**
+Bucket-size tuning (P4: 5/25/100 MB) and fp16 gradient compression (P5) were not run. Bandwidth is the same for fp16 and fp32, so compression would halve the bytes and save about 22 ms per step (~0.2%; the fp16 all-reduce of the 0.99 GB compressed gradients takes ~26 ms); bucket tuning has a similar ceiling. On NVLink there is nothing to win (`docs/TASKS.csv` M7.4, M7.5); they remain future work for PCIe nodes.
 
 ![Fig. 4: all-reduce bus bandwidth vs message size](figures/report/fig4_allreduce.png)
-*Fig. 4 **[TBD: generated by analysis/plots.py]**. All-reduce bus bandwidth against message size on 2 NVLink-connected V100s, with the 25 MB bucket and the 1.98 GB full gradient marked.*
+*Fig. 4 (`analysis/plots.py`). All-reduce bus bandwidth against message size on 2 NVLink-connected V100s, with the 25 MB bucket and the 1.98 GB full gradient marked.*
 
 ### 6.5 Stragglers and load imbalance
 
@@ -350,13 +373,13 @@ Each rank generates for its own prompts, and generation length is set by the lon
 | Update | **4.00 s**, ~2.7 s of it in the NCCL all-reduce | 1.42 s | |
 
 - **The wait lands in the update's all-reduce,** not in old_logprobs as first suspected. This is the straggler signature: a long NCCL kernel on the faster rank (`docs/TASKS.csv` M4.7).
-- **In the timing run,** the rollout imbalance is 1.11: the slower GPU generates 11% longer than the mean (`runs/base_2gpu`). With 2 ranks and a slowest-rank rollout of about 7.5 s, this implies a mean of about 6.8 s, so the faster rank idles about 1.5 s per step. That is about 16% of the 9.2 s step, which matches the phase shares adding up to 116%. (This is derived arithmetic. **[TBD: verify with per-rank straggler idle from metrics.jsonl]**)
-- **The imbalance should grow with N,** because each step waits for the slowest of N independent rollouts: **[TBD: imbalance at 3-4 GPUs]**.
+- **In the timing run,** the rollout imbalance is 1.11: the slower GPU generates 11% longer than the mean (`runs/base_2gpu`). With 2 ranks and a slowest-rank rollout of about 7.5 s, this implies a mean of about 6.8 s: the average rank idles ~0.7 s per step (Fig. 5's idle per GPU), and the faster of the two ~1.5 s. That is about 16% of the 9.2 s step, which matches the phase shares adding up to 116%. The optimized runs show the same pattern: imbalance 1.10, phase shares adding up to 113% (`runs/opt_2gpu`). (Derived from per-step means, not measured per rank.)
+- **The imbalance should grow with N,** because each step waits for the slowest of N independent rollouts. Without 3-4 GPU runs this stays a prediction. Weak scaling has less imbalance (1.06 / 1.04), because 48 sequences per GPU make each rank's longest answer more likely to reach the 256-token limit.
 
 Length-aware prompt assignment (S2/O6) could reduce the imbalance, but it is not implemented. Note that the imbalance comes mostly from sampled response length, which is not known before generation, so balancing by prompt length can only remove part of it.
 
 ![Fig. 5: rollout imbalance and per-GPU idle vs GPUs](figures/report/fig5_imbalance.png)
-*Fig. 5 **[TBD: generated by analysis/plots.py]**. Rollout imbalance (max/mean) and per-GPU idle time against GPU count.*
+*Fig. 5 (`analysis/plots.py`). Rollout imbalance (max/mean) and per-GPU idle time against GPU count.*
 
 ![Fig. E: 2 GPUs, rank 0 step timeline](figures/prof_2gpu_rank0_step_timeline.png)
 ![Fig. F: 2 GPUs, rank 1 step timeline](figures/prof_2gpu_rank1_step_timeline.png)
@@ -390,7 +413,7 @@ Source: `analysis/memory_report.py runs/unopt_1gpu_t50`.
 - **Memory is not the limiting resource.** The peak uses 52% of the GPU (17.7 of 34.1 GB). Generation needs only a 0.32 GB KV cache, so larger generation batches would fit easily.
 - **The allocator, not the model, fills the GPU.** Reserved memory is 97% of the GPU, so 15.4 GB is held but unused at the peak. Tensor shapes change every step (sequence length, 152k-wide logits, a growing KV cache), so freed blocks often don't fit the next request. This leads to occasional "OOM ... retrying" warnings, each costing a synchronization. They occurred at step 26 of `runs/fmt0.25_ep1`, at steps 58 (rank 0) and 270 (rank 1) of `runs/base_2gpu`, and at step 20 of `runs/base_1gpu_s43`. Freeing the cache after each eval removed the retry that followed the eval. `expandable_segments:True` (O4) is the proposed fix, but it has not been attempted.
 - **Logits dominate the update's short-lived memory** because of the 152k vocabulary. Chunked log-probs (P3) would free memory but not save time, so they were deferred.
-- **Peak per GPU by run:** 18.3 GB (`runs/fmt0.25_ep1`), 19.4 GB (`runs/base_2gpu`), optimized **[TBD]**.
+- **Peak per GPU by run:** 18.3 GB (`runs/fmt0.25_ep1`), 19.4 GB (`runs/base_2gpu`), 19.3 GB (`runs/weak_2gpu`); optimized 18.4 GB (`runs/opt_1gpu`), 19.4 GB (`runs/opt_2gpu`), 19.3 GB (`runs/opt_weak_2gpu`). The allocator retries persist in the optimized runs (3 at 1 GPU, 4 at 2 GPUs), as expected, since O4 was not applied.
 
 ### 6.7 CPU scaling: data preparation
 
@@ -407,12 +430,25 @@ The single run so far used 32 CPUs (job 11919685) and took 7 min 38 s:
 
 At 32 workers, the parallel stage is about 1% of the wall time. By Amdahl's law, adding workers can change the total by at most a few seconds. The worker sweep measures how verify throughput itself scales.
 
-Worker sweep (`sbatch scripts/slurm/cpu_sweep.sbatch`, workers 1/2/4/8/16/32, `short` partition, 32 CPUs): **[TBD: verify rows/s and stage times vs workers, `runs/cpu_sweep_<job>`, `docs/TASKS.csv` B2.7]**.
+Worker sweep (`sbatch scripts/slurm/cpu_sweep.sbatch`, `short` partition, 32 CPUs, 81k rows, input already cached; `docs/TASKS.csv` B2.7):
+
+| Workers | Verify | Speedup | Efficiency | Whole job | Whole-job speedup |
+|---|---|---|---|---|---|
+| 1 | 59.3 s | 1.00x | 100% | 70 s | 1.00x |
+| 2 | 30.1 s | 1.97x | 99% | 34 s | 2.08x |
+| 4 | 15.7 s | 3.78x | 94% | 20 s | 3.58x |
+| 8 | 8.6 s | 6.88x | 86% | 13 s | 5.55x |
+| 16 | 5.1 s | 11.72x | 73% | 9 s | 7.94x |
+| 32 | 3.2 s | 18.72x | 59% | 7 s | 9.95x |
+
+- **Amdahl on the whole job.** The serial part (load from cache, dedupe, write) is ~4 s in every run from 2 workers up, so the whole job flattens at ~10x while the verify stage reaches ~19x. The bound with infinite workers is (59.3 + 4) / 4 ≈ 16x.
+- **The parallel stage itself loses efficiency past 8 workers** for two reasons. Granularity: the pool hands out chunks of 1,000 rows, so 81 chunks over 32 workers means some get 3 and some 2, and the stage waits for the slowest (at best ~84% efficiency), the same straggler effect as the GPUs. And a fixed per-process start-up cost (spawning a process and importing math-verify) that does not shrink with fewer rows.
+- **Caveat.** The 1-worker run's serial part (~11 s) is inflated by a first-run cache effect, which makes the 2-worker whole-job speedup look super-linear (2.08x). The verify-stage curve is unaffected and is the headline result.
 
 ![Fig. 8: data-prep throughput vs CPU workers](figures/report/fig_cpu_scaling.png)
-*Fig. 8 **[TBD: generated by analysis/plots.py]**. Verify-stage and whole-job speedup against the number of CPU worker processes, and time per stage.*
+*Fig. 8 (`analysis/plots.py`). Verify-stage and whole-job speedup against the number of CPU worker processes, and time per stage.*
 
-For training, the CPU is a single thread that launches GPU kernels (99% busy). DataLoader workers are idle and data wait is 0.00% (`runs/unopt_1gpu_t50`). An optional 2- vs 8-core training test was not run **[TBD: run or drop]**.
+For training, the CPU is a single thread that launches GPU kernels (99% busy). DataLoader workers are idle and data wait is 0.00% (`runs/unopt_1gpu_t50`). An optional 2- vs 8-core training test was not run (dropped: one thread does the launching).
 
 ### 6.8 Accuracy parity
 
@@ -425,29 +461,28 @@ For training, the CPU is a single thread that launches GPU kernels (99% busy). D
 | `runs/fmt0.25_ep1` (seed 42) | 1 | 48.4% [45.8-51.1] | reference |
 | `runs/base_1gpu_s43` (seed 43) | 1 | 45.9% [43.3-48.6] | seed spread about 2.5 points |
 | `runs/base_2gpu` | 2 | 46.9% [44.2-49.6] | inside the 1-GPU interval: parity |
-| optimized, 1 GPU | 1 | **[TBD: opt_1gpu accuracy]** | **[TBD]** |
-| optimized, 2 GPUs strong | 2 | **[TBD: opt_2gpu accuracy]** | **[TBD]** |
-| 3-4 GPUs | 3-4 | **[TBD: multigpu]** | **[TBD]** |
+| `runs/opt_1gpu` (optimized) | 1 | 48.2% [45.5-50.9] | inside the unoptimized 1-GPU interval: the optimizations keep accuracy |
+| `runs/opt_2gpu` (optimized) | 2 | 45.8% [43.1-48.5] | inside the optimized 1-GPU interval, at the lower edge of the unoptimized one, and equal to the seed-43 run: parity |
 
 The 200-problem subset curve of `runs/base_2gpu` matches the 1-GPU curve step by step. Against wall-clock time it shifts left: training takes 45.9 vs 57.8 min, and sharded evaluation takes 8.4 vs 14.3 min.
 
 ![Fig. 7a: held-out accuracy vs step](figures/report/accuracy_vs_step.png)
 ![Fig. 7b: held-out accuracy vs training time](figures/report/accuracy_vs_time.png)
 ![Fig. 7c: training curves](figures/report/training_curves.png)
-*Fig. 7 **[TBD: generated by analysis/plots.py]**. Held-out GSM8K accuracy against step (curves should overlap) and against training time (curves should shift left), plus reward, entropy and response-length curves.*
+*Fig. 7 (`analysis/plots.py`). Held-out GSM8K accuracy against step (curves should overlap) and against training time (curves should shift left), plus reward, entropy and response-length curves.*
 
 ### 6.9 Summary table
 
-**[TBD: replace with `figures/report/summary_table.md` from analysis/plots.py.]** Known values:
+From `figures/report/summary_table.md` (`analysis/plots.py`). Step times exclude the first 2 steps; weak efficiency uses the same steps on both sides; weak "speedup" is throughput (prompts per second) relative to 1 GPU.
 
-| Config | GPUs | Step (s) | Rollout tok/s | Speedup | Efficiency | Peak mem (GB) | Async ceiling | Accuracy |
-|---|---|---|---|---|---|---|---|---|
-| unopt 1 GPU (`fmt0.25_ep1`) | 1 | 11.5 | 811 | 1.00 | 100% | 18.3 | **[TBD]** | 48.4% |
-| unopt 1 GPU (`unopt_1gpu_t50`, 50 steps) | 1 | 11.8 | 782 | – | – | 17.7 | 1.43x | n/a |
-| unopt 2 GPU strong (`base_2gpu`) | 2 | 9.2 | 851 | 1.26-1.31 | 63-65% | 19.4 | **[TBD]** | 46.9% |
-| unopt 2 GPU weak (`weak_2gpu`) | 2 | 12.4 | 1,366 | – | 93-97% (weak) | **[TBD]** | **[TBD]** | n/a |
-| O1 1 GPU (`o1_1gpu_t50`) | 1 | 11.0 | 772 | – | – | 17.6 | 1.34x | n/a |
-| optimized 1 / 2 strong / 2 weak | | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** | **[TBD]** |
+| Run | Pipeline | Scaling | GPUs | Step (s) | Speedup | Eff. (%) | vs unopt 1 GPU | Rollout tok/s | All-reduce (% step) | Imbalance | Peak mem (GB) | Async ceiling | GSM8K (%) | 95% CI |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `fmt0.25_ep1` | unoptimized | reference | 1 | 11.53 | 1.00 | 100 | 1.00 | 811 | | 1.00 | 18.3 | 1.43 | 48.4 | 45.8-51.1 |
+| `base_2gpu` | unoptimized | strong | 2 | 9.16 | 1.26 | 63 | 1.26 | 851 | 0.5 | 1.11 | 19.4 | 1.24 | 46.9 | 44.2-49.6 |
+| `weak_2gpu` | unoptimized | weak | 2 | 12.43 | 1.92 | 96 | | 1,366 | 0.4 | 1.06 | 19.3 | 1.41 | | |
+| `opt_1gpu` | optimized | reference | 1 | 10.46 | 1.00 | 100 | 1.10 | 921 | | 1.00 | 18.4 | 1.38 | 48.2 | 45.5-50.9 |
+| `opt_2gpu` | optimized | strong | 2 | 8.19 | 1.28 | 64 | 1.41 | 900 | 0.6 | 1.10 | 19.4 | 1.21 | 45.8 | 43.1-48.5 |
+| `opt_weak_2gpu` | optimized | weak | 2 | 10.47 | 1.93 | 97 | | 1,604 | 0.5 | 1.04 | 19.3 | 1.38 | | |
 
 ---
 
@@ -463,9 +498,9 @@ Going from 48 to 24 sequences per GPU halves the useful arithmetic, but only sho
 - **O1 removes work that already scaled.** It shortens the 1-GPU step by 6.8%, but the simple model predicts the 2-GPU speedup drops from 1.24x to 1.21x.
 - **O2, O3 and O5 shrink generation,** the part that does not scale, so they improve both the step time and the speedup. The model predicts 1.36x at 2 GPUs if generation becomes 2x cheaper.
 
-The report should therefore compare absolute time to solution, not only speedup. The optimized pipeline may show a lower speedup while being faster at every GPU count **[TBD: confirm with final runs]**.
+The report should therefore compare absolute time to solution, not only speedup. The final runs confirm it: the optimized pipeline is faster at every GPU count (1.10x on 1 GPU, 1.12x on 2), yet its speedup is unchanged (1.28x vs 1.26x), because O1 and O2 pull the speedup in opposite directions.
 
-**What CUDA graphs (O5) could give.** The per-token cost is mostly launch overhead: about 1,470 short kernels per token, with the CPU main thread 99% busy. A static KV cache plus CUDA graphs (or `torch.compile` with graph capture) would replay each token step as one graph launch. That could cut rollout time several-fold and turn generation into a bandwidth-bound operation (about 1-2 ms per token is the hardware floor estimated above). This would also improve strong scaling, because the remaining rollout time would depend more on batch size. O5 is listed as out of scope in the project plan, needs approval, and may not work on V100 with PyTorch 2.14. It is future work.
+**What CUDA graphs (O5) could give.** The per-token cost is mostly launch overhead: about 1,470 short kernels per token, with the CPU main thread 99% busy. A static KV cache plus CUDA graphs (or `torch.compile` with graph capture) would replay each token step as one graph launch. The profile after O2 bounds the gain: a decode step takes 30.5 ms of wall time but only ~21 ms of GPU work (`runs/prof_o2_1gpu`, `runs/opt_1gpu`). Removing all launch overhead would therefore give at most ~1.4x on generation and ~1.3x per step (10.5 → ~8.2 s), not the several-fold an earlier estimate suggested. It would improve strong scaling too, because the remaining rollout time would depend more on batch size. Beyond that, the remaining ~21 ms per token is attention (~26%), top-p sampling over the 152k vocabulary (~24%), the remaining casts and copies (~20%) and matrix multiplies (~19%), against a hardware floor of about 1-2 ms. O5 is out of scope in the project plan and is future work; a manual `torch.cuda.CUDAGraph` capture is preferable on V100 to `torch.compile`, whose Triton backend may not support sm_70.
 
 **Other future work.**
 - Asynchronous or disaggregated rollouts: the async ceiling is 1.43x on 1 GPU, but rollouts would become off-policy.
@@ -474,7 +509,7 @@ The report should therefore compare absolute time to solution, not only speedup.
 - An optimized inference engine.
 
 **Limitations.**
-- **Small scale.** Results cover 1-2 GPUs on a single node with NVLink. 3-4 GPU results depend on `multigpu` access **[TBD]**, and the 4-GPU numbers in this draft are model predictions.
+- **Small scale.** Results cover 1-2 GPUs on a single node with NVLink. No 3-4 GPU runs were made, so the 4-GPU numbers in this report are model predictions.
 - **Noise.** Timing varies about 4% between 1-GPU runs, which is why speedups are given as ranges.
 - **Profiler effects.** The profiler distorts CPU-heavy phases (rollout takes 13.4 vs 8.3 s), so profiled busy percentages for rollout are lower bounds.
 - **Approved algorithm deviations.** The study settings (no KL, 1 epoch, format weight 0.25, lr 2e-6) differ from the reference algorithm. They are identical across GPU counts, so they do not bias the scaling comparison, but they change the absolute split between phases. In particular, 1 epoch shrinks the scalable update part.
@@ -484,9 +519,9 @@ The report should therefore compare absolute time to solution, not only speedup.
 
 ## 8. Conclusion
 
-Data-parallel GRPO with plain DDP works correctly: 2 GPUs reach the same held-out accuracy as 1 GPU (46.9% vs 48.4% [45.8-51.1]). Strong scaling at a fixed 48-response batch is limited to 1.26-1.31x on 2 GPUs. Communication is not the cause. Generation takes 70% of the step, its time is set by decode steps and per-token launch overhead rather than by batch size, and the faster GPU spends seconds per step waiting for the slower one at the gradient all-reduce. Weak scaling is efficient (93-97%).
+Data-parallel GRPO with plain DDP works correctly: 2 GPUs reach the same held-out accuracy as 1 GPU (46.9% vs 48.4% [45.8-51.1]). Strong scaling at a fixed 48-response batch is limited to 1.26-1.31x on 2 GPUs. Communication is not the cause. Generation takes 70% of the step, its time is set by decode steps and per-token launch overhead rather than by batch size, and the faster GPU spends seconds per step waiting for the slower one at the gradient all-reduce. Weak scaling is efficient (96-97%).
 
-On one GPU, we removed a redundant pass (−6.8%) and traced the largest GPU cost in generation, 43% of its kernel time, to an fp32 key cache re-cast on every token. **[TBD: one or two sentences on the measured effect of O2/O3 and on the final optimized speedup and efficiency at 2 (and 3-4) GPUs.]**
+On one GPU, we removed a redundant pass (−6.8%) and traced the largest GPU cost in generation, 43% of its kernel time, to an fp32 key cache re-cast on every token. Storing the key cache in fp16 (O2, bit-exact) removed two-thirds of the casts but only 7.7% of the decode time, and a different attention kernel (O3) was slower. Together, O1 and O2 make the step 1.10x faster on 1 GPU and 1.12x faster on 2 GPUs at the same accuracy, but the 2-GPU speedup stays at 1.28x (64%): after O2 the GPU does ~21 ms of work in each 30.5 ms decode step, so generation is limited by the CPU launching ~1,400 kernels per token.
 
 The broader lesson: for RL post-training of small models, the scaling bottleneck is generation, which is latency-bound. Improving it, not the data-parallel training part, is what improves both absolute speed and parallel efficiency.
 
@@ -524,9 +559,10 @@ Please verify all entries (the arXiv IDs were written from memory).
 | `runs/base_2gpu`, `runs/weak_2gpu` | 2-GPU strong and weak scaling |
 | `runs/prof_1gpu`, `runs/prof_2gpu` | 8-step profiler traces |
 | `runs/unopt_1gpu_t50`, `runs/o1_1gpu_t50` | 50-step timing: unoptimized, O1 |
-| `runs/opt_{ctrl,o2,o3,o2o3}_t50_<tag>`, `runs/allreduce_2gpu_<tag>.json` | **[TBD: opt_variants job]** |
-| `runs/cpu_sweep_<job>` | **[TBD: CPU worker sweep]** |
-| **[TBD]** | Final optimized runs: 1 GPU 300 steps, 2 GPU strong, 2 GPU weak, 3-4 GPU |
+| `runs/opt_{ctrl,o2,o3,o2o3}_t50_12203448`, `runs/allreduce_2gpu_12203448.json` | O2/O3 variants on one GPU, same node; all-reduce benchmark (job 12203448) |
+| `runs/cpu_sweep_<job>` | CPU worker sweep, 1-32 workers **[TBD: job id]** |
+| `runs/opt_1gpu`, `runs/opt_2gpu`, `runs/opt_weak_2gpu` | Final optimized runs (O1 + O2): 1 GPU 300 steps (job 12225461), 2 GPU strong 300 steps (job 12237358), 2 GPU weak 50 steps |
+| `runs/prof_o2_1gpu` | 8-step profiler trace of the optimized pipeline (job 12241132) |
 
 ## Appendix B: Reproducing
 

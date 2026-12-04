@@ -29,12 +29,12 @@ Last updated: Nov 27, 2026.
 
 | Pipeline | 1 GPU step | 2 GPUs strong: step, speedup, efficiency | 2 GPUs weak efficiency | Held-out accuracy (1 GPU / 2 GPUs) |
 |---|---|---|---|---|
-| Unoptimized (`fmt0.25_ep1`, `base_2gpu`, `weak_2gpu`) | 11.5 s | 9.2 s, 1.26–1.31×, 63–65% | 93–97% | 48.4% / 46.9% (parity) |
+| Unoptimized (`fmt0.25_ep1`, `base_2gpu`, `weak_2gpu`) | 11.5 s | 9.2 s, 1.26–1.31×, 63–65% | **96.1%**\* | 48.4% / 46.9% (parity) |
 | + O1 only (`o1_1gpu_t50`, 50 steps) | 11.0 s | – | – | – |
 | + O1 + O2, 50 steps (job 12203448; same-node O1 control 11.3 s) | 10.7 s | – | – | – |
-| Optimized (`opt_1gpu`, `opt_2gpu`, `opt_weak_2gpu`) | **10.5 s** (1.10–1.14×) | **8.2 s** (1.12× vs unoptimized), **1.28×, 64%** | step 10.5 s (vs 12.4 s: 1.18×), ~100%* | **48.2%** / **45.8%** (parity) |
+| Optimized (`opt_1gpu`, `opt_2gpu`, `opt_weak_2gpu`) | **10.5 s** (1.10–1.14×) | **8.2 s** (1.12× vs unoptimized), **1.28×, 64%** | step 10.5 s (vs 12.4 s: 1.18×), **96.7%**\* | **48.2%** / **45.8%** (parity) |
 
-\*Against `opt_1gpu`'s steps 3–300. `analysis/plots.py` now compares the same steps (3–50) on both sides; that number replaces this one once the plots run. The unoptimized 93–97% was computed the whole-run way too.
+\*Same steps (3–50) on both sides (`analysis/plots.py`): 1 GPU 11.94 s vs 12.43 s unoptimized, 10.13 s vs 10.47 s optimized. Against the whole 300-step 1-GPU runs they would read 92.8% and 99.9%: answer length, and so step time, changes during training.
 
 **What the final runs show:** the optimizations make every GPU count ~10–14% faster, but the strong-scaling speedup is unchanged (1.28× vs 1.26–1.31×). That is what the Amdahl model in §6 predicts: O1 removes work that already scaled (speedup down), O2 shortens generation (speedup up), and the two roughly cancel. Per decode step, 2 GPUs with half the sequences each are only 1.08× faster (30.5 → 28.3 ms): generation barely shrinks with batch size. Part of the 2-GPU run's gain also comes from shorter answers in that run (mean 126 vs 145 tokens; 239 vs 248 decode steps).
 
