@@ -4,7 +4,7 @@ import pytest
 
 pytest.importorskip("matplotlib")
 
-from analysis.profile_plots import collect, kernel_type, main, timeline
+from analysis.profile_plots import collect, kernel_type, main, plot_types, timeline
 from tests.test_profile_report import X, synthetic_trace
 
 
@@ -59,3 +59,27 @@ def test_cli_writes_four_plots(tmp_path):
                     "prof_rank0_kernel_time_by_type.png", "prof_rank0_step_timeline.png"]
     rep = json.loads((tmp_path / "prof" / "profile_report_rank0.json").read_text())
     assert len(rep["steps"]) == 1
+
+
+@pytest.mark.parametrize("xmax", [None, 9.0])
+def test_kernel_type_chart_xmax_fixes_the_axis(tmp_path, xmax):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as real_plt
+
+    seen = {}
+
+    class Spy:                                   # records the axis limits before the figure is closed
+        def __getattr__(self, name):
+            return getattr(real_plt, name)
+
+        def close(self, fig):
+            seen["xlim"] = fig.axes[0].get_xlim()
+            real_plt.close(fig)
+
+    plot_types(Spy(), collect(synthetic_trace()), 1, "t", str(tmp_path / "k.png"), xmax=xmax)
+    assert (tmp_path / "k.png").exists()
+    if xmax is None:
+        assert seen["xlim"][1] < 0.01             # auto range: the synthetic trace has microseconds of work
+    else:
+        assert seen["xlim"] == (0.0, 9.0)

@@ -140,7 +140,8 @@ def plot_busy(plt, rep: dict, title: str, path: str):
     plt.close(fig)
 
 
-def plot_types(plt, data: dict, n_steps: int, title: str, path: str):
+def plot_types(plt, data: dict, n_steps: int, title: str, path: str, xmax: float | None = None):
+    """xmax fixes the x-axis (seconds), so before/after charts of two runs share one scale."""
     n = max(n_steps, 1)
     phs = [p for p in PHASE_ORDER if p in data["by_type"]]
     fig, ax = plt.subplots(figsize=(7.5, 0.6 * len(phs) + 2.0), facecolor=SURFACE)
@@ -159,7 +160,10 @@ def plot_types(plt, data: dict, n_steps: int, title: str, path: str):
                     va="center", fontsize=8.5, color=TEXT)
     ax.set_yticks(range(len(phs)), list(reversed(phs)))
     ax.grid(axis="y", visible=False)
-    ax.margins(x=0.15)
+    if xmax:
+        ax.set_xlim(0, xmax)
+    else:
+        ax.margins(x=0.15)
     ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, ncol=4, loc="upper center",
               bbox_to_anchor=(0.5, -0.22))
     fig.tight_layout(rect=(0, 0.04, 1, 1))
@@ -227,6 +231,8 @@ def main(argv=None):
     p.add_argument("--rank", type=int, default=0)
     p.add_argument("--out", default=None, help="output directory (default: <run>/profile_plots)")
     p.add_argument("--step", type=int, default=0, help="which profiled step the timeline shows (0 = first)")
+    p.add_argument("--xmax", type=float, default=None,
+                   help="fixed x-axis limit (s) of the kernel-type chart, to compare runs on one scale")
     args = p.parse_args(argv)
     paths = find_traces(args.run_dir, args.rank)
     if not paths:
@@ -246,7 +252,7 @@ def main(argv=None):
     files = [os.path.join(out, f"{name}_{s}.png") for s in
              ("gpu_busy_by_phase", "kernel_time_by_type", "kernel_durations", "step_timeline")]
     plot_busy(plt, rep, f"GPU busy vs idle per phase: {label}", files[0])
-    plot_types(plt, data, len(rep["steps"]), f"GPU time by kernel type: {label}", files[1])
+    plot_types(plt, data, len(rep["steps"]), f"GPU time by kernel type: {label}", files[1], xmax=args.xmax)
     plot_durations(plt, data, f"Kernel durations per phase: {label}", files[2])
     if tl:
         plot_timeline(plt, tl, f"One training step on the GPU ({tl['step']}): {label}", files[3])

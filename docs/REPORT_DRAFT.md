@@ -2,7 +2,7 @@
 
 CSYE7105 High Performance Parallel Machine Learning, final project report (draft)
 
-> **Draft note.** This draft was generated from the project documents (`docs/PROJECT_PLAN.md`, `docs/BOTTLENECK_ANALYSIS.md`, `docs/ARCHITECTURE.md`, `docs/TASKS.csv`, `configs/experiments/baseline_g12.yaml`). The author still has to rewrite it in their own words and check every number against the run directories cited. Results that do not exist yet are marked **[TBD: ...]**. Paths are relative to the repository root, and figure paths are relative to `docs/`. Optimization IDs (O1-O7) follow `docs/BOTTLENECK_ANALYSIS.md` §6, not the older numbering in `docs/PROJECT_PLAN.md` §8.
+> **Draft note.** This draft was generated from the project documents (`docs/PROJECT_PLAN.md`, `docs/BOTTLENECK_ANALYSIS.md`, `docs/ARCHITECTURE.md`, `docs/TASKS.csv`, `configs/experiments/baseline_g12.yaml`). The author still has to rewrite it in their own words and check every number against the run directories cited. All results are filled in from the final runs (Dec 4); the study covers 1-2 GPUs, and 3-4 GPU numbers are model predictions. Paths are relative to the repository root, and figure paths are relative to `docs/`. Optimization IDs (O1-O7) follow `docs/BOTTLENECK_ANALYSIS.md` §6, not the older numbering in `docs/PROJECT_PLAN.md` §8.
 
 ---
 
@@ -126,7 +126,7 @@ The modules are `train/` (step, rollout, loss, advantages, distributed), `profil
 | Cluster | Northeastern Explorer (Slurm) |
 | GPU | NVIDIA Tesla V100-SXM2-32GB (sm_70, no bf16); PyTorch reports 34.1 GB (decimal) |
 | GPU interconnect | NVLink (NV2 between GPU pairs, verified with `nvidia-smi topo -m` on d1002); nodes `d10xx` have 4 GPUs (d1013, d1022 have 3) |
-| Host CPU | **[TBD: CPU model and cores of the d10xx nodes, from `runs/<run>/job_env.txt`]** |
+| Host CPU | 28-core x86_64 node: 2 sockets × 14 cores, no hyperthreading; 191 GB RAM (`scontrol show node` for d1012 and d1022, where `opt_1gpu` and `opt_2gpu` ran) |
 | CPUs per job | 4 (1 GPU), 8 (2 GPUs), 16 (4 GPUs, planned); OpenMP threads = CPUs / ranks |
 | Storage | All writable paths (`/courses`, `/home`, `/scratch`, `/projects`) are NFS on VAST |
 
@@ -134,7 +134,6 @@ The modules are `train/` (step, rollout, loss, advantages, distributed), `profil
 |---|---|---|---|
 | `gpu` | 1 | 8 h | 1-GPU runs |
 | `gpu-short` | 2 (verified) | 2 h | 1- and 2-GPU runs (all results so far) |
-| `multigpu` | up to 8 | 24 h | 3-4 GPU runs; not used (no 3-4 GPU results; **[TBD: confirm access status]**) |
 | `short` | CPU only | – | Data preparation, CPU sweep, trace analysis |
 
 All scaling runs use V100-SXM2 nodes, and each multi-GPU run stays on a single node.
@@ -145,8 +144,8 @@ All scaling runs use V100-SXM2 nodes, and each multi-GPU run stays on a single n
 |---|---|
 | Python | 3.12 |
 | PyTorch | 2.14.1, CUDA 12.6 build (2.15 dropped Volta) |
-| NCCL | **[TBD: from `config.json` env block]** |
-| transformers | **[TBD: Explorer version from `config.json`]** (the CPU diagnosis in §6.2 used 5.24.1) |
+| NCCL | 2.29.3 (`runs/opt_2gpu/config.json`) |
+| transformers | 5.22.2 on Explorer (`runs/opt_2gpu/config.json`); the CPU diagnosis in §6.2 used 5.24.1 locally. The fp32 key cache it found is confirmed on Explorer by the before/after profiles (casts 43% → 20% of rollout GPU time) |
 | Other | datasets, math-verify, pandas, pyarrow, pyyaml, matplotlib, psutil, pytest |
 
 ### 4.3 Model and data
