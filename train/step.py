@@ -1,4 +1,4 @@
-"""One GRPO step, phase by phase (ported from reference/grpo_train_v100.py, lines 366-482).
+"""One GRPO step, phase by phase.
 
 train/train.py calls grpo_step once per iteration:
 

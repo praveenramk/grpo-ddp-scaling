@@ -1,5 +1,5 @@
 #!/bin/bash
-# Parity check (milestone 2): reference/grpo_train_v100.py vs the new code on the same V100,
+# Parity check (milestone 2): reference vs the new code on the same V100,
 # 5 steps, same seed, 1 prompt x 4 rollouts, fp16, the same 2,000 streamed problems, and the
 # reference's GradScaler init_scale (65536). From the repo root:
 #   sbatch scripts/slurm/parity.sbatch

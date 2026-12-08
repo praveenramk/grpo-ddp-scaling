@@ -1,5 +1,4 @@
-# All defaults. Matches reference/grpo_train_v100.py except where docs/PROJECT_PLAN.md §3
-# says otherwise (batch_size 1, init_scale 1024). Other configs override only what they change.
+# All defaults. Other configs override only what they change.
 model:
   name: Qwen/Qwen2.5-0.5B-Instruct
 data:

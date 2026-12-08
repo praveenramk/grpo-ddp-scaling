@@ -10,7 +10,7 @@ scaling) the per-GPU batch is derived as global / world_size, and a world size t
 divide it is an error, so a launch never silently changes the global batch.
 
 Setup order (seed -> tokenizer -> policy -> reference -> DDP -> optimizer -> data) follows
-reference/grpo_train_v100.py so the RNG state, and therefore the data order and the first
+reference so the RNG state, and therefore the data order and the first
 rollouts, match the reference on the parity check.
 
 One iteration of the loop: fetch a batch (t_data) -> grpo_step (t_step, synchronized) ->

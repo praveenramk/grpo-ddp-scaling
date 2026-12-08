@@ -1,4 +1,4 @@
-"""Parity check: new repo vs reference/grpo_train_v100.py on the same GPU, seed and data.
+"""Parity check: new implementations vs reference on the same GPU, seed and data.
 
     python -m analysis.parity runs/parity_ref runs/parity_new
 

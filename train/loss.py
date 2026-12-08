@@ -1,4 +1,4 @@
-"""PPO-clip + KL loss for GRPO (ported from reference/grpo_train_v100.py), plus diagnostics.
+"""PPO-clip + KL loss for GRPO, plus diagnostics.
 
 Used in the update phase of train/step.py, once per micro-batch:
 - grpo_per_response: the objective that is backpropagated;
